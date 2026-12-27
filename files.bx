@@ -2,10 +2,10 @@
   files.bx: lines at the end of a file; a new file each day or when it's full;
   and what happens to the old ones: packed, and removed when there are too many.
 
-  A file is opened for each group of lines and closed again. So one that was
-  moved away or removed (logrotate) is made again by the next line, a program
-  that is killed has nothing left to write, and several programs can write to
-  one file.
+  The file stays open, and each group of lines is handed to the system at once:
+  a program that is killed has nothing left to write. Every so often (100 ms), a
+  look at its name says if the file was moved away or removed (logrotate): then
+  the next line makes a new one. Several programs can write to one file.
 */
 
 import fs
@@ -22,6 +22,9 @@ type State {
   zone: time.Zone?
   // The file being written, and when the next one starts (ns).
   path: String = ""
+  open: fs.File? = none
+  // When its name was last looked at (ns, by the clock of the lines).
+  looked: Int = 0
   until: Int = 0
   size: Int = 0
   // There are old files to look at, and the process that does.
@@ -47,7 +50,7 @@ type State {
     for i in 0..lines.len() {
       let full = most > 0 and self.size + bytes > 0 and self.size + bytes + lines[i].len() > most
       if full or times[i] >= self.until {
-        self.append(waiting)
+        self.append(waiting, times[i])
         waiting = []
         bytes = 0
         if times[i] >= self.until {
@@ -59,7 +62,7 @@ type State {
       waiting.push(lines[i])
       bytes += lines[i].len()
     }
-    self.append(waiting)
+    self.append(waiting, times[times.len() - 1])
     // After the lines: before the first one, there may be no folder yet.
     if self.untidy and self.lost == 0 {
       self.untidy = false
@@ -67,22 +70,42 @@ type State {
     }
   }
 
-  private var fn append(self, lines: List[String]) {
+  private var fn append(self, lines: List[String], ns: Int) {
     if lines.len() == 0 {
       return
     }
+    // (A clock that was put back looks too.)
+    let since = ns - self.looked
+    let look = since < 0 or since >= self.files.look_ms * 1_000_000
+    if look {
+      self.looked = ns
+    }
     let text = lines.join("")
-    match added(self.path, text, self.files.sync) {
-      ok -> self.size += text.len()
+    match added(self.open, look, self.path, text, self.files.sync) {
+      ok(f) -> {
+        self.open = f
+        self.size += text.len()
+      }
       err(e) -> {
         self.lost += lines.len()
         self.why = e.message
+        self.let_go()
       }
     }
   }
 
+  // Closes the file, for the next one or to try again from the start.
+  private var fn let_go(self) {
+    match self.open {
+      some(f) -> f.close() catch _ {}
+      none -> {}
+    }
+    self.open = none
+  }
+
   // The file for the time `ns`: another day, another file.
   private var fn turn(self, ns: Int) {
+    self.let_go()
     let every = self.files.every
     if every == "" {
       self.path = self.files.path
@@ -98,6 +121,7 @@ type State {
 
   // The file is full: it gets the time in its name, and a new one starts.
   var fn put_aside(self, ns: Int) {
+    self.let_go()
     let stamp = shape.moment(ns, self.zone).format("YYYY-MM-DD[T]HH-mm-ss.SSS")
     var name = named(self.files.path, stamp)
     var n = 2
@@ -123,17 +147,39 @@ type State {
 
 // ================================================================ writing
 
-// Adds `text` to the file, making its folder when there is none.
-private fn added(path: String, text: String, sync: Bool) -> ! {
-  fs.append(path, text) catch _ {
+// Adds `text` to the file: `now`, unless a `look` says that another one has its
+// name. Gives the file it's in.
+private fn added(now: fs.File?, look: Bool, path: String, text: String, sync: Bool) -> fs.File! {
+  let f = match now {
+    some(f) -> look ? still(f, path) : f
+    none -> opened(path)
+  }
+  f.write_text(text)
+  if sync {
+    f.sync()
+  } else {
+    f.flush()
+  }
+  f
+}
+
+// The file, or a new one if somebody moved it away.
+private fn still(f: fs.File, path: String) -> fs.File! {
+  if f.moved() {
+    f.close()
+    return opened(path)
+  }
+  f
+}
+
+// Opens the file to add to it, making its folder when there is none.
+private fn opened(path: String) -> fs.File! {
+  fs.open_append(path) catch _ {
     let folder = folder_of(path)
     if folder != "" and not fs.exists(folder) {
       fs.make_dir(folder)
     }
-    fs.append(path, text)
-  }
-  if sync {
-    fs.sync(path)
+    fs.open_append(path)
   }
 }
 

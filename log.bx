@@ -452,6 +452,8 @@ type Files {
   keep_bytes: Int = 0
   compress: Bool = false
   sync: Bool = false
+  // How often to look whether the file still has its name, in ms.
+  look_ms: Int = 100
 }
 
 // A destination and its settings.
@@ -826,6 +828,18 @@ type Setup {
       fn(f: Files) -> Files {
         var n = f
         n.sync = true
+        n
+      }
+    )
+  }
+
+  // How often to look whether the file was moved away or removed, as logrotate
+  // does: 100 ms if you don't say, 0 for before each group of lines.
+  fn look_every(self, ms: Int) -> Setup {
+    self.each_file(
+      fn(f: Files) -> Files {
+        var n = f
+        n.look_ms = ms
         n
       }
     )

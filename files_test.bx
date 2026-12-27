@@ -9,6 +9,7 @@ import log
 import process
 import time
 
+let MS = 1_000_000
 let DAY = 86_400_000_000_000
 // 2026-12-27 14:30:05.123 UTC, a Sunday.
 let NS = 1_798_381_805_123_000_000
@@ -51,7 +52,22 @@ fn test_a_missing_folder_is_made() -> ! {
 // What logrotate does: the file has another name, and the program goes on.
 fn test_a_file_that_was_moved_away_starts_again() -> ! {
   let dir = fs.temp_dir()
-  let s = after(state(log.to_file("{dir}/app.log"), none), "a", NS)
+  var s = after(state(log.to_file("{dir}/app.log"), none), "a", NS)
+  fs.rename("{dir}/app.log", "{dir}/app.log.1")
+  // It looks every 100 ms: until then, the lines go on in the same file.
+  s = after(s, "b", NS + 99 * MS)
+  s = after(s, "c", NS + 100 * MS)
+  assert_eq(fs.read("{dir}/app.log.1"), "a\nb\n")
+  assert_eq(fs.read("{dir}/app.log"), "c\n")
+  // The clock was put back: it looks at once. Removed is moved away too.
+  fs.remove("{dir}/app.log")
+  let _ = after(s, "d", NS)
+  assert_eq(fs.read("{dir}/app.log"), "d\n")
+}
+
+fn test_a_look_before_each_group() -> ! {
+  let dir = fs.temp_dir()
+  let s = after(state(log.to_file("{dir}/app.log").look_every(0), none), "a", NS)
   fs.rename("{dir}/app.log", "{dir}/app.log.1")
   let _ = after(s, "b", NS)
   assert_eq(fs.read("{dir}/app.log.1"), "a\n")

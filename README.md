@@ -230,10 +230,11 @@ fn main() {
 | `.keep_size("2 GB")` | The oldest go when all of them pass that size together |
 | `.compress()` | Old files are packed with gzip: `app-2026-12-26.log.gz` |
 | `.sync()` | Each group of lines waits until it's really on the disk, safe from a power cut. The disk takes some milliseconds for that |
+| `.look_every(ms)` | How often to look whether the file was moved away (below): 100 ms if you don't say, 0 for before each group of lines |
 
 - Sizes are in `B`, `KB`, `MB` or `GB`, and a KB is 1,024 bytes. Dates are those of `.zone(...)`, or else UTC.
 - Only files with a name this package gives are ever packed or removed. `app-backup.log` stays.
-- **logrotate** works without a signal: the file is opened for each group of lines, so when it's moved away, the next line starts a new one.
+- **logrotate** works without a signal: every 100 ms the package looks whether the file still has its name, so when it's moved away, a new one starts. Lines of those 100 ms go to the end of the old one, where nothing is lost.
 - **A full disk, or a folder you can't write in, never stops the program.** The log says so once on the error output and counts the lines that are lost (`log.stats().lost`). When the file works again, it has a line that says how many.
 
 ## Forms: people, JSON, logfmt, yours
