@@ -1,0 +1,524 @@
+/*
+  shape.bx: what a line looks like: for people, as JSON or as logfmt; the time,
+  the colors, and what must not be shown (secrets, codes that move the cursor).
+
+  The values of a line travel as the inside of a JSON object, in one text, each
+  with a comma before it: ,"order":1437,"city":"Laval". A JSON line takes it as
+  it is.
+*/
+
+import json
+import levels
+import log.{Entry, Field, Form, Target}
+import time
+
+// ================================================================ values
+
+// The values of `body` and one more. `value` is JSON.
+fn added(body: String, name: String, value: String) -> String {
+  is_plain_name(name) ? "{body},\"{name}\":{value}" : "{body},{json.encode(name)}:{value}"
+}
+
+private fn is_plain_name(name: String) -> Bool {
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if b < 32 or b == 34 or b == 92 {
+      return false
+    }
+  }
+  true
+}
+
+// The values of `body`, one by one.
+fn fields_of(body: String) -> List[Field] {
+  var out: List[Field] = []
+  var i = 0
+  while i < body.len() {
+    let colon = text_end(body, i + 1)
+    let end = value_end(body, colon + 1)
+    out.push(Field(plain(body.slice(i + 1, colon)), body.slice(colon + 1, end)))
+    i = end
+  }
+  out
+}
+
+// The place after a JSON text that starts at `from`.
+private fn text_end(s: String, from: Int) -> Int {
+  var i = from + 1
+  while s.byte(i) != 34 {
+    i += s.byte(i) == 92 ? 2 : 1
+  }
+  i + 1
+}
+
+// The place after the JSON value that starts at `from`: a comma, or the end.
+private fn value_end(s: String, from: Int) -> Int {
+  var i = from
+  var depth = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if b == 34 {
+      i = text_end(s, i)
+      continue
+    }
+    if b == 44 and depth == 0 {
+      return i
+    }
+    if b == 123 or b == 91 {
+      depth++
+    }
+    if b == 125 or b == 93 {
+      depth--
+    }
+    i++
+  }
+  i
+}
+
+// A JSON value as a person reads it: a text without its quotes.
+fn plain(value: String) -> String {
+  if value.byte(0) != 34 {
+    return value
+  }
+  if not value.contains("\\") {
+    return value.slice(1, value.len() - 1)
+  }
+  let text: String? = json.decode(value)
+  text ?? value
+}
+
+// The values of a list, put together again.
+fn body_of(fields: List[Field]) -> String {
+  var body = ""
+  for f in fields {
+    body = added(body, f.name, f.json)
+  }
+  body
+}
+
+// ================================================================ secrets
+
+/*
+  A value is hidden when its name ends with one of these, without looking at
+  capitals, spaces, - and _: "password", "db_password", "X-Api-Key". So
+  "token_count" and "password_changed_at" are shown.
+*/
+let SECRETS = [
+  "password", "passwd", "pwd", "passphrase", "passwordhash", "passwordconfirmation", "secret", "token", "apikey",
+  "accesskey", "secretkey", "privatekey", "signingkey", "encryptionkey", "authorization", "cookie", "credentials", "cvv",
+  "cvc", "cardnumber", "ssn"
+]
+
+let HIDDEN = "\"[hidden]\""
+
+fn is_secret(name: String, words: List[String]) -> Bool {
+  let bare = bare_name(name)
+  for w in words {
+    if w != "" and bare.ends_with(w) {
+      return true
+    }
+  }
+  false
+}
+
+// A name without capitals, spaces, - and _.
+fn bare_name(name: String) -> String {
+  name.lower().replace("_", "").replace("-", "").replace(" ", "")
+}
+
+/*
+  Must the log look closer at this value before it's written? For a name that
+  may be a secret or one of the line's own, and for a value with names inside.
+  Every value of every line comes here: the last two letters rule out nearly
+  all of them.
+*/
+fn is_odd(name: String, value: String) -> Bool {
+  let first = value.byte(0)
+  if first == 123 or first == 91 {
+    return true
+  }
+  let n = name.len()
+  if n < 3 {
+    return false
+  }
+  let shortest = match (name.byte(n - 2) | 32) * 256 + (name.byte(n - 1) | 32) {
+    0x7264 -> 8                         // password
+    0x7764 -> 3                         // passwd, pwd
+    0x7365 -> 10                        // passphrase
+    0x7368 -> 12                        // password_hash
+    0x6F6E -> 13                        // authorization, password_confirmation
+    0x6574 -> 6                         // secret
+    0x656E -> 5                         // token
+    0x6579 -> 6                         // api_key and the other keys
+    0x6965 -> 6                         // cookie
+    0x6C73 -> 11                        // credentials
+    0x7676 -> 3                         // cvv
+    0x7663 -> 3                         // cvc
+    0x736E -> 3                         // ssn
+    0x6572 -> 10                        // card_number
+    0x6D70 -> return name == "timestamp"
+    0x656C -> return name == "level"
+    0x6765 -> return name == "message"
+    0x7274 -> return name == "part"
+    _ -> return false
+  }
+  n >= shortest and is_secret(name, SECRETS)
+}
+
+// The values, with [hidden] for the secret ones, also inside other values.
+fn hidden(body: String, words: List[String]) -> String {
+  var out = ""
+  for f in fields_of(body) {
+    out = added(out, f.name, is_secret(f.name, words) ? HIDDEN : hidden_inside(f.json, words))
+  }
+  out
+}
+
+// What's inside a JSON object, as a body, and back.
+fn inside_of(value: String) -> String {
+  value.len() == 2 ? "" : ",{value.slice(1, value.len() - 1)}"
+}
+
+private fn object(body: String) -> String {
+  "\{{body.slice(body == "" ? 0 : 1, body.len())}\}"
+}
+
+private fn hidden_inside(value: String, words: List[String]) -> String {
+  match value.byte(0) {
+    123 -> object(hidden(inside_of(value), words))
+    91 -> {
+      let inside = value.slice(1, value.len() - 1)
+      var items: List[String] = []
+      var i = 0
+      while i < inside.len() {
+        let end = value_end(inside, i)
+        items.push(hidden_inside(inside.slice(i, end), words))
+        i = end + 1
+      }
+      "[{items.join(",")}]"
+    }
+    _ -> value
+  }
+}
+
+// ================================================================ text from outside
+
+/*
+  `text` on one line, and with nothing in it that moves the cursor: line breaks,
+  escape codes, and the marks that turn the direction of text around are
+  written out: \n, \u001b, \u202e.
+*/
+fn clean(text: String) -> String {
+  var parts: List[String] = []
+  var from = 0
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b >= 32 and b < 127 {
+      i++
+      continue
+    }
+    let size = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4
+    let shown = shown_code(text, i, size)
+    if shown != "" {
+      parts.push(text.slice(from, i))
+      parts.push(shown)
+      from = i + size
+    }
+    i += size
+  }
+  if from == 0 {
+    return text
+  }
+  parts.push(text.slice(from, text.len()))
+  parts.join("")
+}
+
+// How a letter that isn't plain ASCII is written; "" for as it is.
+private fn shown_code(text: String, i: Int, size: Int) -> String {
+  let b = text.byte(i)
+  let code = match size {
+    1 -> b
+    2 -> (b & 31) << 6 | text.byte(i + 1) & 63
+    3 -> (b & 15) << 12 | (text.byte(i + 1) & 63) << 6 | text.byte(i + 2) & 63
+    _ -> return ""
+  }
+  match code {
+    9 -> return "\\t"
+    10 -> return "\\n"
+    13 -> return "\\r"
+    _ -> {}
+  }
+  let turns = code == 0x200E or code == 0x200F or (code >= 0x2028 and code <= 0x202E) or (code >= 0x2066 and code <= 0x2069)
+  code < 160 or turns ? "\\u{hex(code >> 8)}{hex(code & 255)}" : ""
+}
+
+private fn hex(n: Int) -> String {
+  let digits = "0123456789abcdef"
+  digits.slice(n / 16, n / 16 + 1) + digits.slice(n % 16, n % 16 + 1)
+}
+
+// `text` cut to `most` bytes, never in the middle of a letter.
+fn shortened(text: String, most: Int) -> String {
+  if text.len() <= most {
+    return text
+  }
+  var end = most
+  while end > 0 and text.byte(end) & 0xC0 == 0x80 {
+    end--
+  }
+  "{text.slice(0, end)}... ({text.len() - end} more bytes)"
+}
+
+// The values, each at most `most` bytes long: a longer one becomes a text.
+fn shortened_values(body: String, most: Int) -> String {
+  if body.len() <= most {
+    return body
+  }
+  var out = ""
+  for f in fields_of(body) {
+    out = added(out, f.name, f.json.len() <= most ? f.json : json.encode(shortened(plain(f.json), most)))
+  }
+  out
+}
+
+// ================================================================ the time
+
+let ISO = "iso"
+
+// The moment `ns`, seen from a zone; none is UTC.
+fn moment(ns: Int, zone: time.Zone?) -> time.Time {
+  let t = time.Time(ns, 0, none)
+  match zone {
+    some(z) -> t.in_zone(z)
+    none -> t
+  }
+}
+
+/*
+  Writes the time of a line. Lines come many to a second, and only the first
+  of each works out the date.
+*/
+type Clock {
+  layout: String
+  zone: time.Zone?
+  // The layout up to the seconds, and whether milliseconds follow.
+  whole: String = ""
+  with_ms: Bool = false
+  second: Int = -1
+  start: String = ""
+  end: String = ""
+  now: String = ""
+
+  var fn set(self, ns: Int) {
+    match self.layout {
+      "unix" -> self.now = "{ns / 1_000_000_000}"
+      "unix_ms" -> self.now = "{ns / 1_000_000}"
+      "unix_ns" -> self.now = "{ns}"
+      _ -> self.write_date(ns)
+    }
+  }
+
+  private var fn write_date(self, ns: Int) {
+    let second = ns / 1_000_000_000
+    if second != self.second or self.whole == "" {
+      let t = moment(ns, self.zone)
+      self.second = second
+      self.start = t.format(self.whole == "" ? self.layout : self.whole)
+      if self.layout == ISO {
+        let away = t.format("Z")
+        self.end = away == "+00:00" ? "Z" : away
+      }
+    }
+    if self.with_ms {
+      let ms = ns / 1_000_000 % 1000
+      let zeros = ms < 10 ? "00" : ms < 100 ? "0" : ""
+      self.now = "{self.start}.{zeros}{ms}{self.end}"
+    } else {
+      self.now = self.start
+    }
+  }
+
+  // Is the time a number, without quotes in JSON?
+  fn is_number(self) -> Bool {
+    self.layout.starts_with("unix")
+  }
+}
+
+fn clock(layout: String, zone: time.Zone?) -> Clock {
+  if layout == ISO {
+    return Clock(layout, zone, "YYYY-MM-DD[T]HH:mm:ss", true)
+  }
+  if layout.ends_with(".SSS") and not layout.slice(0, layout.len() - 4).contains("S") {
+    return Clock(layout, zone, layout.slice(0, layout.len() - 4), true)
+  }
+  Clock(layout, zone, layout.contains("S") ? "" : layout)
+}
+
+// ================================================================ the forms
+
+/*
+  A destination's form, with what never changes from line to line worked out
+  once.
+*/
+type Look {
+  form: Form
+  names: Map[String, String]
+  // Pieces of a JSON line: what's before the time, and between the time and
+  // the message, by level.
+  open: String = ""
+  middle: List[String] = []
+  part_name: String = ""
+  // Do the values' names need a look? Yes when the line's own were changed.
+  renamed: Bool = false
+  labels: List[String] = []
+  colors: Bool = false
+  palette: Map[String, String] = {}
+}
+
+let OWN = ["timestamp", "level", "message", "part"]
+
+fn look(t: Target, colors: Bool, number_time: Bool) -> Look {
+  var labels: List[String] = []
+  for name in levels.NAMES {
+    labels.push(t.level_names[name] ?? (is_people(t.form) ? name.upper().pad_right(8, " ") : name))
+  }
+  var l = Look(form: t.form, names: t.names, labels: labels, colors: colors, palette: t.palette)
+  let time_name = named(t.names, "timestamp")
+  let level_name = named(t.names, "level")
+  let quote = number_time ? "" : "\""
+  l.open = time_name == "" ? "\{" : "\{{json.encode(time_name)}:{quote}"
+  for label in labels {
+    var middle = time_name == "" ? "" : "{quote},"
+    if level_name != "" {
+      middle += "{json.encode(level_name)}:{json.encode(label)},"
+    }
+    l.middle.push("{middle}{json.encode(named(t.names, "message"))}:")
+  }
+  l.part_name = named(t.names, "part")
+  l.renamed = t.names.len() > 0
+  l
+}
+
+private fn is_people(f: Form) -> Bool {
+  match f {
+    People -> true
+    _ -> false
+  }
+}
+
+fn named(names: Map[String, String], name: String) -> String {
+  names[name] ?? name
+}
+
+/*
+  One JSON line. The names of the line itself can't be taken by a value: one
+  called "level" is written "fields.level", or somebody else's text could change
+  how serious a line looks.
+*/
+fn json_line(l: Look, clock: Clock, level: Int, part: String, message: String, body: String, odd: Bool) -> String {
+  let at = clock.layout != "" and l.open != "\{" ? clock.now : ""
+  let of_part = part == "" or l.part_name == "" ? "" : added("", l.part_name, json.encode(part))
+  let values = odd or l.renamed ? own_names_kept(body, l.names) : body
+  "{l.open}{at}{l.middle[level]}{json.encode(message)}{of_part}{values}\}\n"
+}
+
+private fn own_names_kept(body: String, names: Map[String, String]) -> String {
+  var out = ""
+  for f in fields_of(body) {
+    var name = f.name
+    for own in OWN {
+      if f.name == named(names, own) {
+        name = "fields.{f.name}"
+      }
+    }
+    out = added(out, name, f.json)
+  }
+  out
+}
+
+// timestamp=2026-12-27T14:30:05.123Z level=info message="order placed" order=1437
+fn logfmt_line(l: Look, clock: Clock, level: Int, part: String, message: String, body: String) -> String {
+  var words: List[String] = []
+  let own = [clock.now, l.labels[level], message, part]
+  for i in 0..OWN.len() {
+    let name = named(l.names, OWN[i])
+    if name != "" and (own[i] != "" or i == 2) {
+      words.push("{key(name)}={worded(own[i])}")
+    }
+  }
+  for f in fields_of(own_names_kept(body, l.names)) {
+    words.push("{key(f.name)}={worded(plain(f.json))}")
+  }
+  words.join(" ") + "\n"
+}
+
+// A name that can stand before =.
+private fn key(name: String) -> String {
+  if name == "" {
+    return "_"
+  }
+  clean(name).replace(" ", "_").replace("=", "_").replace("\"", "_")
+}
+
+// A value as one word, in quotes when it needs them.
+private fn worded(text: String) -> String {
+  var simple = text != ""
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b <= 32 or b == 34 or b == 61 or b == 92 or b == 127 {
+      simple = false
+      break
+    }
+  }
+  clean(simple ? text : json.encode(text))
+}
+
+// 2026-12-27 14:30:05.123 INFO     db: order placed  order=1437 city=Laval
+fn people_line(l: Look, clock: Clock, level: Int, part: String, message: String, body: String) -> String {
+  let at = clock.now == "" ? "" : "{painted(l, clock.now, "time")} "
+  let label = painted(l, l.labels[level], levels.NAMES[level])
+  let who = part == "" ? "" : "{painted(l, clean(part) + ":", "part")} "
+  var words = ["{at}{label} {who}{clean(message)}"]
+  for f in fields_of(body) {
+    let first = f.json.byte(0)
+    let value = first == 123 or first == 91 ? clean(f.json) : worded(plain(f.json))
+    words.push("{painted(l, key(f.name) + "=", "name")}{value}")
+  }
+  let first = words.len() > 1 ? "{words[0]} " : words[0]
+  words[0] = first
+  words.join(" ") + "\n"
+}
+
+// ================================================================ colors
+
+// What each piece is painted with: codes between ESC[ and m.
+let PALETTE = {
+  "time": "2",
+  "part": "1",
+  "name": "2",
+  "debug": "35",
+  "info": "32",
+  "notice": "36",
+  "warn": "33",
+  "error": "31",
+  "critical": "1;37;41"
+}
+
+private fn painted(l: Look, text: String, what: String) -> String {
+  if not l.colors {
+    return text
+  }
+  let code = l.palette[what] ?? PALETTE[what] ?? ""
+  if code == "" {
+    return text
+  }
+  let esc = String.from_bytes([27]) ?? ""
+  "{esc}[{code}m{text}{esc}[0m"
+}
+
+// ================================================================ your own form
+
+fn entry(ns: Int, zone: time.Zone?, level: Int, part: String, message: String, body: String) -> Entry {
+  Entry(moment(ns, zone), levels.NAMES[level], part, message, fields_of(body))
+}

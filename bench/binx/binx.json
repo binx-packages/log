@@ -1,0 +1,1 @@
+{"name":"log_bench","dependencies":{"log":"../.."},"permissions":{"log":["environment","files"]}}

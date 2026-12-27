@@ -1,0 +1,333 @@
+/*
+  files.bx: lines at the end of a file; a new file each day or when it's full;
+  and what happens to the old ones: packed, and removed when there are too many.
+
+  A file is opened for each group of lines and closed again. So one that was
+  moved away or removed (logrotate) is made again by the next line, a program
+  that is killed has nothing left to write, and several programs can write to
+  one file.
+*/
+
+import fs
+import gzip
+import levels
+import log.{Files}
+import process
+import shape
+import time
+
+// Where a destination is with its files.
+type State {
+  files: Files
+  zone: time.Zone?
+  // The file being written, and when the next one starts (ns).
+  path: String = ""
+  until: Int = 0
+  size: Int = 0
+  tidying: Process? = none
+  // Lines that couldn't be written by the last `write`, and why.
+  lost: Int = 0
+  why: String = ""
+
+  // Writes `lines`; `times` says when each was logged (ns).
+  var fn write(self, lines: List[String], times: List[Int]) {
+    self.lost = 0
+    self.why = ""
+    let most = self.files.most_bytes
+    var waiting: List[String] = []
+    var bytes = 0
+    if self.path == "" {
+      self.turn(times[0])
+    }
+    if most > 0 {
+      self.size = fs.size(self.path) ?? 0
+    }
+    for i in 0..lines.len() {
+      let full = most > 0 and self.size + bytes > 0 and self.size + bytes + lines[i].len() > most
+      if full or times[i] >= self.until {
+        self.append(waiting)
+        waiting = []
+        bytes = 0
+        if times[i] >= self.until {
+          self.turn(times[i])
+        } else {
+          self.put_aside(times[i])
+        }
+      }
+      waiting.push(lines[i])
+      bytes += lines[i].len()
+    }
+    self.append(waiting)
+  }
+
+  private var fn append(self, lines: List[String]) {
+    if lines.len() == 0 {
+      return
+    }
+    let text = lines.join("")
+    match added(self.path, text, self.files.sync) {
+      ok -> self.size += text.len()
+      err(e) -> {
+        self.lost += lines.len()
+        self.why = e.message
+      }
+    }
+  }
+
+  // The file for the time `ns`: another day, another file.
+  private var fn turn(self, ns: Int) {
+    let every = self.files.every
+    if every == "" {
+      self.path = self.files.path
+      self.until = 9_223_372_036_854_775_807
+    } else {
+      let from = start_of(every, shape.moment(ns, self.zone))
+      self.path = named(self.files.path, from.format(stamp_layout(every)))
+      self.until = end_of(every, from).ns
+    }
+    self.size = fs.size(self.path) ?? 0
+    self.tidy()
+  }
+
+  // The file is full: it gets the time in its name, and a new one starts.
+  private var fn put_aside(self, ns: Int) {
+    let stamp = shape.moment(ns, self.zone).format("YYYY-MM-DD[T]HH-mm-ss.SSS")
+    var name = named(self.files.path, stamp)
+    var n = 2
+    while fs.exists(name) or fs.exists(name + ".gz") {
+      name = named(self.files.path, "{stamp}.{n}")
+      n++
+    }
+    fs.rename(self.path, name) catch e {
+      // The lines go on into the full one: too long is better than lost.
+      levels.say("{e.message}, so it goes on growing")
+    }
+    self.size = fs.size(self.path) ?? 0
+    self.tidy()
+  }
+
+  private var fn tidy(self) {
+    let f = self.files
+    if f.compress or f.keep > 0 or f.keep_days > 0 or f.keep_bytes > 0 {
+      self.tidying = spawn tidy_after(self.tidying, f, self.path)
+    }
+  }
+}
+
+// ================================================================ writing
+
+// Adds `text` to the file, making its folder when there is none.
+private fn added(path: String, text: String, sync: Bool) -> ! {
+  fs.append(path, text) catch _ {
+    let folder = folder_of(path)
+    if folder != "" and not fs.exists(folder) {
+      fs.make_dir(folder)
+    }
+    fs.append(path, text)
+  }
+  if sync {
+    fs.sync(path)
+  }
+}
+
+/*
+  Does the file end in the middle of a line? A disk that got full can take half
+  of one. The next line must not be glued to it.
+*/
+fn is_torn(path: String) -> Bool {
+  (last_byte(path) ?? 10) != 10
+}
+
+private fn last_byte(path: String) -> Int! {
+  let size = fs.size(path)
+  if size == 0 {
+    return 10
+  }
+  let f = fs.open_raw(path)
+  f.seek(size - 1)
+  let last: Bytes? = f.read_block(1)
+  f.close()
+  match last {
+    some(b) -> b.byte(0)
+    none -> 10
+  }
+}
+
+// ================================================================ names
+
+fn folder_of(path: String) -> String {
+  path.slice(0, name_at(path) > 0 ? name_at(path) - 1 : 0)
+}
+
+// Where the name starts, after the folders.
+private fn name_at(path: String) -> Int {
+  var i = path.len()
+  while i > 0 and path.byte(i - 1) != 47 {
+    i--
+  }
+  i
+}
+
+// Where the ending (".log") starts; the end when there is none.
+private fn ending_at(path: String) -> Int {
+  var i = path.len() - 1
+  while i > name_at(path) {
+    if path.byte(i) == 46 {
+      return i
+    }
+    i--
+  }
+  path.len()
+}
+
+// storage/app.log and "2026-12-27" give storage/app-2026-12-27.log.
+fn named(path: String, stamp: String) -> String {
+  let at = ending_at(path)
+  "{path.slice(0, at)}-{stamp}{path.slice(at, path.len())}"
+}
+
+private fn stamp_layout(every: String) -> String {
+  match every {
+    "hour" -> "YYYY-MM-DD[T]HH"
+    "month" -> "YYYY-MM"
+    _ -> "YYYY-MM-DD"
+  }
+}
+
+private fn start_of(every: String, t: time.Time) -> time.Time {
+  match every {
+    "hour" -> t.start_of_hour()
+    "week" -> t.start_of_week()
+    "month" -> t.start_of_month()
+    _ -> t.start_of_day()
+  }
+}
+
+private fn end_of(every: String, from: time.Time) -> time.Time {
+  match every {
+    "hour" -> from.add_hours(1)
+    "week" -> from.add_days(7).start_of_day()
+    "month" -> from.add_months(1).start_of_day()
+    _ -> from.add_days(1).start_of_day()
+  }
+}
+
+// ================================================================ old files
+
+// A file that was put aside, or an earlier day's.
+type Old {
+  path: String
+  // When, as in its name. The last of a day is called by the day alone, and
+  // comes after those with a time: hence the ~, which is after every digit.
+  order: String
+  size: Int
+}
+
+// One at a time: `before` is the last one started.
+private fn tidy_after(before: Process?, f: Files, current: String) {
+  process.Low.set_priority()
+  match before {
+    some(p) -> {
+      let _ = p.wait()
+    }
+    none -> {}
+  }
+  tidy_up(f, current, time.now()) catch e {
+    levels.say(e.message)
+  }
+}
+
+// Packs the old files and removes the ones that are too many, too old or too
+// much. `current` is never touched.
+fn tidy_up(f: Files, current: String, now: time.Time) -> ! {
+  if f.compress {
+    for old in old_files(f, current) {
+      if not old.path.ends_with(".gz") {
+        pack(old.path)
+      }
+    }
+  }
+  let olds = old_files(f, current)
+  let oldest_day = now.add_days(-f.keep_days).format("YYYY-MM-DD")
+  var files = 1
+  var bytes = fs.size(current) ?? 0
+  // From the newest to the oldest: once one goes, those before it go too.
+  var i = olds.len() - 1
+  while i >= 0 {
+    let old = olds[i]
+    let day = old.order.slice(0, old.order.len() - 1).split("T")[0]
+    files++
+    bytes += old.size
+    let too_many = f.keep > 0 and files > f.keep
+    let too_old = f.keep_days > 0 and day < oldest_day.slice(0, day.len())
+    let too_much = f.keep_bytes > 0 and bytes > f.keep_bytes
+    if too_many or too_old or too_much {
+      fs.remove(old.path)
+    }
+    i--
+  }
+}
+
+// The old files of `f`, the oldest first.
+fn old_files(f: Files, current: String) -> List[Old]! {
+  let folder = folder_of(f.path)
+  let start = name_at(f.path)
+  let at = ending_at(f.path)
+  let before = f.path.slice(start, at) + "-"
+  let ending = f.path.slice(at, f.path.len())
+  var out: List[Old] = []
+  for name in fs.list(folder == "" ? (start > 0 ? "/" : ".") : folder) {
+    let bare = name.ends_with(".gz") ? name.slice(0, name.len() - 3) : name
+    let path = f.path.slice(0, start) + name
+    if path == current or not bare.starts_with(before) or not bare.ends_with(ending) {
+      continue
+    }
+    if bare.len() < before.len() + ending.len() {
+      continue
+    }
+    let stamp = bare.slice(before.len(), bare.len() - ending.len())
+    if is_stamp(stamp) {
+      out.push(Old(path, stamp + "~", fs.size(path) ?? 0))
+    }
+  }
+  out.sort_by(fn(o) => o.order)
+  out
+}
+
+// "2026-12", "2026-12-27", "2026-12-27T14", "2026-12-27T14-30-05.123": only
+// files named by this package are ever packed or removed.
+private fn is_stamp(text: String) -> Bool {
+  let pattern = "0000-00-00T00-00-00.000"
+  if text.len() < 7 {
+    return false
+  }
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    let digit = b >= 48 and b <= 57
+    if i >= pattern.len() ? (not digit and b != 46) : pattern.byte(i) == 48 ? not digit : b != pattern.byte(i) {
+      return false
+    }
+  }
+  true
+}
+
+/*
+  Packs a file, a piece at a time, so a big one doesn't fill the memory. It has
+  another name until it's whole: a program that ends halfway leaves the old file
+  as it was.
+*/
+fn pack(path: String) -> ! {
+  let part = path + ".gz.part"
+  let from = fs.open_raw(path)
+  let to = fs.create(part)
+  while true {
+    match from.read_block(1 << 20)? {
+      some(block) -> to.write_block(gzip.compress(block))
+      none -> break
+    }
+  }
+  from.close()
+  to.close()
+  fs.rename(part, path + ".gz")
+  fs.remove(path)
+}

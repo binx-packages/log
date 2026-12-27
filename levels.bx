@@ -1,0 +1,167 @@
+/*
+  levels.bx: how serious a line is, and which lines are wanted:
+  "info,db=debug,http=off" read into a Filter.
+*/
+
+import io
+
+// ================================================================ levels
+
+let DEBUG = 1
+let INFO = 2
+let NOTICE = 3
+let WARN = 4
+let ERROR = 5
+let CRITICAL = 6
+let OFF = 7
+
+// The names, by number.
+let NAMES = ["all", "debug", "info", "notice", "warn", "error", "critical", "off"]
+
+// What others call them: Monolog, syslog, zap, zerolog, logrus and Rust's log.
+let NUMBERS = {
+  "all": 1,
+  "trace": 1,
+  "debug": 1,
+  "info": 2,
+  "notice": 3,
+  "warn": 4,
+  "warning": 4,
+  "error": 5,
+  "err": 5,
+  "critical": 6,
+  "crit": 6,
+  "fatal": 6,
+  "panic": 6,
+  "alert": 6,
+  "emergency": 6,
+  "off": 7,
+  "none": 7
+}
+
+// The number of a level's name, in any capitals; none when it isn't one.
+fn number(name: String) -> Int? {
+  NUMBERS[name.trim().lower()]
+}
+
+// The number, or `other` after saying on the error output that it isn't one.
+fn number_or(name: String, other: Int) -> Int {
+  match number(name) {
+    some(n) -> n
+    none -> {
+      say(wrong(name))
+      other
+    }
+  }
+}
+
+private fn wrong(name: String) -> String {
+  "\"{name}\" isn't a level (debug, info, notice, warn, error, critical, off)"
+}
+
+// What goes wrong with the log itself is told here, and never stops the
+// program.
+fn say(what: String) {
+  io.print_error("log: {what}")
+}
+
+// ================================================================ which lines
+
+// The level of one part, and of the parts inside it: "db" is for "db.pool" too.
+type Rule {
+  part: String
+  level: Int
+}
+
+type Filter {
+  base: Int = 2
+  rules: List[Rule] = []
+  // Only the lines whose message has this text.
+  text: String = ""
+
+  // The least serious level wanted from `part`: the longest rule wins.
+  fn level_for(self, part: String) -> Int {
+    var level = self.base
+    var longest = 0
+    for r in self.rules {
+      if r.part.len() > longest and is_in(part, r.part) {
+        level = r.level
+        longest = r.part.len()
+      }
+    }
+    level
+  }
+
+  fn wants(self, part: String, level: Int, message: String) -> Bool {
+    let least = part == "" or self.rules.len() == 0 ? self.base : self.level_for(part)
+    level >= least and (self.text == "" or message.contains(self.text))
+  }
+}
+
+// Is `part` the part `outer`, or inside it?
+fn is_in(part: String, outer: String) -> Bool {
+  part == outer or (part.len() > outer.len() and part.starts_with(outer) and part.byte(outer.len()) == 46)
+}
+
+/*
+  Reads "info,db=debug,http=off/order": the level of everything, those of some
+  parts, and after a / the text a message must have. What can't be read is
+  told and left out.
+*/
+fn read(text: String) -> Filter {
+  var f = Filter()
+  var levels = text
+  match text.find("/") {
+    some(at) -> {
+      f.text = text.slice(at + 1, text.len())
+      levels = text.slice(0, at)
+    }
+    none -> {}
+  }
+  for piece in levels.split(",") {
+    let words = piece.split("=")
+    if piece.trim() == "" {
+      continue
+    }
+    if words.len() == 1 {
+      f.base = number_or(piece, f.base)
+    } else {
+      match number(words[1]) {
+        some(n) -> f.rules.push(Rule(words[0].trim(), n))
+        none -> say(wrong(words[1]))
+      }
+    }
+  }
+  f
+}
+
+/*
+  One filter that wants whatever one of these wants. For any part, the longest
+  rule of all of them is the longest of each one too, so its level is the least
+  of theirs.
+*/
+fn together(filters: List[Filter]) -> Filter {
+  var all = Filter(base: OFF)
+  var parts: List[String] = []
+  for f in filters {
+    if f.base < all.base {
+      all.base = f.base
+    }
+    for r in f.rules {
+      if not parts.contains(r.part) {
+        parts.push(r.part)
+      }
+    }
+  }
+  for part in parts {
+    var least = OFF
+    for f in filters {
+      let level = f.level_for(part)
+      if level < least {
+        least = level
+      }
+    }
+    all.rules.push(Rule(part, least))
+  }
+  all
+}

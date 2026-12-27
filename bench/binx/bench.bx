@@ -1,0 +1,68 @@
+/*
+  bench.bx: the time of one line, for bench/run.py.
+
+    bench <case> <lines> <processes> <file, or - for the error output> <form> <wait or queue>
+*/
+
+import log
+import os
+import time
+
+fn plain(n: Int) {
+  for _i in 0..n {
+    log.info("order placed")
+  }
+}
+
+fn five(n: Int) {
+  for i in 0..n {
+    log
+      .with("order", i)
+      .with("city", "Laval")
+      .with("items", 3)
+      .with("paid", true)
+      .with("customer", "cust_81")
+      .info("order placed")
+  }
+}
+
+fn below(n: Int) {
+  for _i in 0..n {
+    log.debug("order placed")
+  }
+}
+
+fn work(what: String, n: Int, done: Channel[Bool]) {
+  match what {
+    "plain" -> plain(n)
+    "five" -> five(n)
+    _ -> below(n)
+  }
+  done.send(true)
+}
+
+fn main() {
+  let args = os.args()
+  let n = args[1].to_int() ?? 0
+  let processes = args[2].to_int() ?? 1
+  var s = args[3] == "-" ? log.to_screen() : log.to_file(args[3])
+  if args[4] == "json" {
+    s = s.json()
+  }
+  if args[5] == "queue" {
+    s = s.queued(16_000)
+  }
+  log.setup(s)
+  log.info("order placed")
+
+  let done: Channel[Bool] = channel()
+  let start = time.now().ns
+  for _p in 0..processes {
+    spawn work(args[0], n / processes, done)
+  }
+  for _p in 0..processes {
+    let _ = done.receive()
+  }
+  log.flush()
+  print("{(time.now().ns - start).to_float() / n.to_float()}")
+}

@@ -1,0 +1,1011 @@
+/*
+  writer.bx: the process that writes every line, and how the others reach it.
+
+  Each process keeps a short text, its ticket: which levels are wanted, whether
+  to wait, and where the writer listens. A process gets it from the one that
+  started it, so a line that isn't wanted costs a look at one letter of it.
+
+    ticket: 2 1 5 w 000000012345 005000|db=1,http=7
+            | | | | |            |      the levels of parts
+            | | | | |            how long a line may wait, in ms
+            | | | | the name of the writer's channels
+            | | | w: wait for room in the queue, d: drop the line
+            | | from this level on, wait until the line is written
+            | the least serious level any part wants
+            the least serious level wanted
+
+  The guard process of the writer is registered under the ticket's own text: a
+  ticket whose name nobody has is out of date, and the process asks for a new
+  one. That's how a change of level reaches everybody.
+*/
+
+import env
+import files
+import io
+import levels
+import log
+import math
+import process
+import shape
+import time
+
+// The names of what processes hold (process.put).
+let TICKET = "log.ticket"
+let SHARED = "log.shared"
+let FAKING = "log.faking"
+
+// The ticket of the log's own processes: no line is wanted.
+let NOWHERE = "777w000000000000000001"
+
+let ID_AT = 4
+let ID_END = 16
+let PATIENCE_END = 22
+
+// A line on its way to the writer.
+type Said {
+  ns: Int
+  level: Int
+  part: String
+  message: String
+  body: String
+  odd: Bool
+  often: Int
+  counted_as: String
+  written: Channel[Bool]?
+}
+
+enum Sent {
+  One(line: Said)
+  // Every line before it is written.
+  Flush(done: Channel[Bool])
+  // Another level for every destination. The answer is the new ticket.
+  Wanted(levels: String, ticket: Channel[String])
+  // Another writer took over: end when nothing comes any more.
+  Retire
+  // A destination of the program's own is ready for more.
+  Ready(index: Int, lost: Int, why: String)
+  Show(answer: Channel[List[log.Entry]])
+  Count(answer: Channel[log.Stats])
+}
+
+// ================================================================ a line, from any process
+
+fn put(l: log.Line, level: Int, message: String) {
+  let t = ticket()
+  if level + 48 < t.byte(l.from == "" ? 0 : 1) or not is_open(t, l.from, level) {
+    return
+  }
+  var body = l.body
+  var odd = l.odd
+  match process.get(SHARED) {
+    some(kept) -> {
+      body = body + kept.slice(1, kept.len())
+      odd = odd or kept.byte(0) == 49
+    }
+    none -> {}
+  }
+  let inbox: Channel[Sent] = channel_named(t.slice(ID_AT, ID_END))
+  let ns = time.now().ns
+  if level + 48 >= t.byte(2) {
+    let written: Channel[Bool] = channel(1)
+    inbox.send(One(Said(ns, level, l.from, message, body, odd, l.often, l.counted_as, written)))
+    let _ = written.receive_within(patience(t))
+  } else if has_room(t) {
+    inbox.send(One(Said(ns, level, l.from, message, body, odd, l.often, l.counted_as, none)))
+  }
+}
+
+fn is_wanted(part: String, level: Int) -> Bool {
+  let t = ticket()
+  level + 48 >= t.byte(part == "" ? 0 : 1) and is_open(t, part, level)
+}
+
+// Does `part` want this level? The rules at the end of the ticket know.
+private fn is_open(t: String, part: String, level: Int) -> Bool {
+  if part == "" or t.len() == PATIENCE_END {
+    return level < levels.OFF
+  }
+  var least = t.byte(0) - 48
+  var longest = 0
+  for rule in t.slice(PATIENCE_END + 1, t.len()).split(",") {
+    let name = rule.slice(0, rule.len() - 2)
+    if name.len() > longest and levels.is_in(part, name) {
+      longest = name.len()
+      least = rule.byte(rule.len() - 1) - 48
+    }
+  }
+  level >= least and level < levels.OFF
+}
+
+private fn patience(t: String) -> Int {
+  t.slice(ID_END, PATIENCE_END).to_int() ?? 0
+}
+
+/*
+  Takes a place in the queue. There are as many tokens as places: the writer
+  gives one back for each line it has written.
+*/
+private fn has_room(t: String) -> Bool {
+  let tokens: Channel[Bool] = channel_named(tokens_of(t))
+  if t.byte(3) == 119 {
+    let _ = tokens.receive_within(patience(t))
+    return true
+  }
+  match tokens.receive_within(0) {
+    Message(_) -> true
+    _ -> {
+      let drops: Channel[Bool] = channel_named(drops_of(t))
+      drops.send(true)
+      false
+    }
+  }
+}
+
+// The names of the other two channels are pieces of the ticket too: a slice is
+// cheaper than putting a name together. (`start` and the writer have the
+// settings instead, and put it together.)
+private fn tokens_of(t: String) -> String {
+  t.slice(ID_AT - 1, ID_END)
+}
+
+private fn drops_of(t: String) -> String {
+  t.slice(ID_AT - 2, ID_END)
+}
+
+// ================================================================ tickets
+
+fn ticket() -> String {
+  match process.get(TICKET) {
+    some(t) -> match process.named(t) {
+      some(_) -> t
+      none -> renewed()
+    }
+    none -> renewed()
+  }
+}
+
+// This process has no ticket, or an old one: the program's, from now on.
+private fn renewed() -> String {
+  let cell = take_current()
+  var t = cell.ticket
+  if t == "" {
+    t = start(log.Setup([log.Target(log.Screen)]))
+  }
+  cell.put_back(t)
+  process.put(TICKET, t)
+  t
+}
+
+/*
+  The ticket of the whole program is in a channel that holds one text: who takes
+  it out has it alone until it's put back. The anchor, a process that only
+  exists, tells whether the text was ever put there.
+*/
+type Current {
+  ticket: String
+
+  fn put_back(self, ticket: String) {
+    let cell: Channel[String] = channel_named("log.current")
+    cell.send(ticket)
+  }
+}
+
+private fn take_current() -> Current {
+  let cell: Channel[String] = channel_named("log.current")
+  match process.named("log.anchor") {
+    some(_) -> {}
+    none -> {
+      let a = spawn anchor()
+      if process.register(a, "log.anchor") {
+        let _ = process.register(a, NOWHERE)
+        cell.send("")
+      } else {
+        a.stop()
+      }
+    }
+  }
+  Current(cell.receive() ?? "")
+}
+
+private fn anchor() {
+  let never: Channel[Bool] = channel(1)
+  let _ = never.receive()
+}
+
+fn replace(s: log.Setup) {
+  if is_faking() {
+    return
+  }
+  let cell = take_current()
+  let t = start(s)
+  if cell.ticket != "" {
+    process.unregister(cell.ticket)
+    inbox_of(cell.ticket).send(Retire)
+  }
+  cell.put_back(t)
+  process.put(TICKET, t)
+}
+
+fn change_level(wanted: String) {
+  let _ = ticket()
+  if is_faking() {
+    return
+  }
+  let cell = take_current()
+  let old = cell.ticket
+  let answer: Channel[String] = channel(1)
+  inbox_of(old).send(Wanted(wanted, answer))
+  let new = answer.receive_within(patience(old)).value() ?? old
+  // The writer goes by the new ticket's name, then no more by the old one.
+  if new != old {
+    match process.named(old) {
+      some(guard) -> {
+        let _ = process.register(guard, new)
+        process.unregister(old)
+      }
+      none -> {}
+    }
+  }
+  cell.put_back(new)
+  process.put(TICKET, new)
+}
+
+private fn inbox_of(t: String) -> Channel[Sent] {
+  let inbox: Channel[Sent] = channel_named(t.slice(ID_AT, ID_END))
+  inbox
+}
+
+// ================================================================ asking the writer
+
+fn flush() -> Bool {
+  ask_flush(ticket())
+}
+
+private fn ask_flush(t: String) -> Bool {
+  let done: Channel[Bool] = channel(1)
+  inbox_of(t).send(Flush(done))
+  done.receive_within(patience(t)).value() ?? false
+}
+
+fn stats() -> log.Stats {
+  let t = ticket()
+  let answer: Channel[log.Stats] = channel(1)
+  inbox_of(t).send(Count(answer))
+  answer.receive_within(patience(t)).value() ?? log.Stats()
+}
+
+// ================================================================ starting
+
+// The value of an environment variable; none when it's empty too.
+fn variable(name: String) -> String? {
+  let v = (env.get(name) ?? "").trim()
+  if v == "" {
+    return none
+  }
+  v
+}
+
+// Starts a writer with these settings, and gives its ticket.
+private fn start(s: log.Setup) -> String {
+  for p in s.problems {
+    levels.say(p)
+  }
+  let id = "{math.random_int(0, 999_999_999_999)}".pad_left(12, "0")
+  if s.queue > 0 {
+    let tokens: Channel[Bool] = channel_named((s.drops ? "d" : "w") + id)
+    for _i in 0..s.queue {
+      tokens.send(true)
+    }
+  }
+  let t = ticket_of(s, id, filters_of(s))
+  let guard = spawn keep_writing(s, id)
+  let _ = process.register(guard, t)
+  t
+}
+
+private fn filters_of(s: log.Setup) -> List[levels.Filter] {
+  var out: List[levels.Filter] = []
+  for t in s.targets {
+    out.push(levels.read(t.wanted == "" ? variable("LOG") ?? "info" : t.wanted))
+  }
+  out
+}
+
+private fn ticket_of(s: log.Setup, id: String, filters: List[levels.Filter]) -> String {
+  let all = levels.together(filters)
+  var any = all.base
+  var rules: List[String] = []
+  for r in all.rules {
+    if r.level < any {
+      any = r.level
+    }
+    rules.push("{r.part}={r.level}")
+  }
+  let waits = s.queue > 0 ? s.waits : levels.DEBUG
+  let ms = s.numbers.patience < 1 ? 1 : s.numbers.patience > 999_999 ? 999_999 : s.numbers.patience
+  let end = rules.len() == 0 ? "" : "|" + rules.join(",")
+  "{all.base}{any}{waits}{s.drops ? "d" : "w"}{id}{"{ms}".pad_left(6, "0")}{end}"
+}
+
+/*
+  The guard: starts the writer, and starts it again if something stops it (a
+  memory limit). What waits in the channel is still there for the new one.
+*/
+private fn keep_writing(s: log.Setup, id: String) {
+  // What a destination or a form of the program's own logs would come back to
+  // it for ever: it's dropped.
+  process.put(TICKET, NOWHERE)
+  process.remove(SHARED)
+  var again = true
+  while again {
+    let w = spawn write_all(s, id)
+    match w.wait() {
+      Finished -> again = false
+      _ -> {
+        levels.say("the writer was stopped, and starts again")
+        // Its last group may have held places in the queue.
+        let tokens: Channel[Bool] = channel_named((s.drops ? "d" : "w") + id)
+        for _i in 0..(s.queue > 0 ? s.numbers.batch : 0) {
+          tokens.send(true)
+        }
+      }
+    }
+  }
+}
+
+// ================================================================ the writer
+
+type Open {
+  target: log.Target
+  filter: levels.Filter
+  // Does it want every line that comes here? Nearly always, with one destination.
+  takes_all: Bool
+  look: shape.Look
+  clock: shape.Clock
+  file: files.State
+  // Lines lost since it last worked.
+  lost: Int = 0
+  // A destination of the program's own: what waits for it, while it's busy.
+  waiting: List[List[log.Entry]] = []
+  waiting_lines: Int = 0
+  busy: Bool = false
+}
+
+// What's remembered of a message for once, every, one_in and sample.
+type Seen {
+  count: Int = 0
+  // When it last passed, or its period started (ns).
+  at: Int = 0
+  left_out: Int = 0
+}
+
+type Writer {
+  setup: log.Setup
+  id: String
+  zone: time.Zone?
+  inbox: Channel[Sent]
+  stats: log.Stats
+  places: List[Open] = []
+  // The group being written, who waits for it, and how many of its lines hold
+  // a place in the queue.
+  batch: List[Said] = []
+  answers: List[Channel[Bool]] = []
+  in_queue: Int = 0
+  flushers: List[Channel[Bool]] = []
+  seen: Map[String, Seen] = {}
+  // How many lines like this one were left out before it; -1: this one too.
+  skipped: Int = 0
+  kept: List[log.Entry] = []
+  // Dropped lines the log hasn't told about yet.
+  untold: Int = 0
+  retired: Bool = false
+
+  // ------------------------------------------------------------ what comes in
+
+  var fn take(self, sent: Sent) {
+    match sent {
+      One(line) -> self.take_line(line)
+      Flush(done) -> self.flushers.push(done)
+      Wanted(wanted, answer) -> {
+        self.finish()
+        self.set_levels(wanted)
+        answer.send(ticket_of(self.setup, self.id, self.filters()))
+      }
+      Retire -> self.retired = true
+      Ready(index, lost, why) -> {
+        self.places[index].busy = false
+        self.count_lost(index, lost, why)
+        self.hand_over(index)
+      }
+      Show(answer) -> {
+        self.finish()
+        answer.send(self.kept)
+      }
+      Count(answer) -> {
+        self.finish()
+        answer.send(self.stats)
+      }
+    }
+  }
+
+  private fn filters(self) -> List[levels.Filter] {
+    var out: List[levels.Filter] = []
+    for p in self.places {
+      out.push(p.filter)
+    }
+    out
+  }
+
+  // Other levels for every destination; "" for those of the setup. They're
+  // kept outside too, for the next writer if this one is stopped.
+  var fn set_levels(self, wanted: String) {
+    let own = filters_of(self.setup)
+    for i in 0..self.places.len() {
+      self.places[i].filter = wanted == "" ? own[i] : levels.read(wanted)
+    }
+    let cell: Channel[String] = channel_named(self.id + ".levels")
+    let _ = cell.receive_within(0)
+    cell.send(wanted)
+    self.see_who_takes_all()
+  }
+
+  // Which destinations want every line that comes: those needn't ask.
+  var fn see_who_takes_all(self) {
+    let all = levels.together(self.filters())
+    for i in 0..self.places.len() {
+      let f = self.places[i].filter
+      self.places[i].takes_all = (
+        all.rules.len() == 0
+        and f.base == all.base
+        and f.text == ""
+        and self.places[i].target.below == levels.OFF
+      )
+    }
+  }
+
+  private var fn take_line(self, line: Said) {
+    match line.written {
+      some(w) -> self.answers.push(w)
+      none -> self.in_queue++
+    }
+    self.stats.lines++
+    self.skipped = 0
+    if line.often != 0 {
+      self.count_often(line)
+    }
+    if self.setup.first > 0 and self.skipped >= 0 {
+      self.count_sample(line)
+    }
+    if self.skipped < 0 {
+      self.stats.left_out++
+      return
+    }
+    self.batch.push(prepared(line, self.setup, self.skipped))
+  }
+
+  // once, every and one_in.
+  private var fn count_often(self, l: Said) {
+    let key = "{l.often} {l.level} {l.part} {l.counted_as == "" ? l.message : l.counted_as}"
+    var s = self.remembered(key)
+    let first = s.count == 0
+    s.count++
+    let passes = if l.often < -1 {
+      (s.count - 1) % -l.often == 0
+    } else if l.often > 0 {
+      first or l.ns - s.at >= l.often * 1_000_000
+    } else {
+      first
+    }
+    self.passed(key, s, passes, l.ns)
+  }
+
+  // The first few of a message in each period, then one of every so many.
+  private var fn count_sample(self, l: Said) {
+    let key = "sample {l.level} {l.part} {l.message}"
+    var s = self.remembered(key)
+    if l.ns - s.at >= self.setup.sample_ms * 1_000_000 {
+      s.count = 0
+      s.at = l.ns
+    }
+    s.count++
+    let over = s.count - self.setup.first
+    let passes = over <= 0 or (self.setup.then_one_in > 0 and over % self.setup.then_one_in == 0)
+    let before = self.skipped
+    self.passed(key, s, passes, s.at)
+    if self.skipped >= 0 {
+      self.skipped += before
+    }
+  }
+
+  private var fn passed(self, key: String, seen: Seen, passes: Bool, at: Int) {
+    var s = seen
+    if passes {
+      self.skipped = s.left_out
+      s.left_out = 0
+      s.at = at
+    } else {
+      self.skipped = -1
+      s.left_out++
+    }
+    // Too many messages to remember: it starts again.
+    if s.count == 1 and self.seen.len() >= self.setup.numbers.remembered {
+      self.seen = {}
+    }
+    self.seen[key] = s
+  }
+
+  private fn remembered(self, key: String) -> Seen {
+    self.seen[key] ?? Seen()
+  }
+
+  // ------------------------------------------------------------ what goes out
+
+  // Writes the group, and tells those who wait for it.
+  var fn finish(self) {
+    if self.setup.drops {
+      self.count_dropped()
+    }
+    if self.batch.len() > 0 {
+      match self.setup.change {
+        some(change) -> self.batch = changed(self.batch, change, self.zone, self.setup.numbers.patience)
+        none -> {}
+      }
+      for i in 0..self.places.len() {
+        self.write_to(i)
+      }
+      self.batch = []
+    }
+    for a in self.answers {
+      a.send(true)
+    }
+    self.answers = []
+    self.free_places()
+    if self.flushers.len() > 0 and not self.is_busy() {
+      for f in self.flushers {
+        f.send(true)
+      }
+      self.flushers = []
+    }
+  }
+
+  private var fn free_places(self) {
+    if self.in_queue == 0 {
+      return
+    }
+    let tokens: Channel[Bool] = channel_named((self.setup.drops ? "d" : "w") + self.id)
+    for _i in 0..self.in_queue {
+      tokens.send(true)
+    }
+    self.in_queue = 0
+  }
+
+  // Is a destination of the program's own still writing?
+  fn is_busy(self) -> Bool {
+    for p in self.places {
+      if p.busy {
+        return true
+      }
+    }
+    false
+  }
+
+  // Once lines aren't dropped any more, the log says how many were.
+  private var fn count_dropped(self) {
+    let drops: Channel[Bool] = channel_named("{self.setup.waits}d{self.id}")
+    var n = 0
+    while drops.receive_within(0).value() ?? false {
+      n++
+    }
+    self.stats.dropped += n
+    self.untold += n
+    if self.untold > 0 and (n == 0 or self.flushers.len() > 0) {
+      self.batch.push(note("the queue was full: {self.untold} lines were dropped"))
+      self.untold = 0
+    }
+  }
+
+  private var fn write_to(self, i: Int) {
+    let place = self.places[i]
+    var lines = self.batch
+    if not place.takes_all {
+      lines = []
+      for l in self.batch {
+        if l.level < place.target.below and place.filter.wants(l.part, l.level, l.message) {
+          lines.push(l)
+        }
+      }
+    }
+    if lines.len() == 0 {
+      return
+    }
+    match place.target.to {
+      Screen -> self.write_text(i, lines)
+      Output -> self.write_text(i, lines)
+      File -> self.write_file(i, lines)
+      Memory -> for l in lines {
+        self.kept.push(entry_of(l, self.zone))
+      }
+      Own(_) -> self.leave_for(i, lines)
+    }
+  }
+
+  private var fn write_text(self, i: Int, lines: List[Said]) {
+    var place = self.places[i]
+    let r = shown(place, lines, self.zone, self.setup.numbers.patience)
+    place.clock = r.clock
+    match place.target.to {
+      Output -> io.write(r.texts.join(""))
+      _ -> io.write_error(r.texts.join(""))
+    }
+    self.places[i] = place
+  }
+
+  private var fn write_file(self, i: Int, lines: List[Said]) {
+    var place = self.places[i]
+    let r = shown(place, lines, self.zone, self.setup.numbers.patience)
+    place.clock = r.clock
+    var texts = r.texts
+    var times: List[Int] = []
+    for l in lines {
+      times.push(l.ns)
+    }
+    // After a disk that was full, the last line may be half a line.
+    if place.lost > 0 and files.is_torn(place.file.path) {
+      texts[0] = "\n" + texts[0]
+    }
+    place.file.write(texts, times)
+    let lost = place.file.lost
+    let why = place.file.why
+    if lost == 0 and place.lost > 0 {
+      let told = shown(place, [note("{place.lost} lines were lost here: the file couldn't be written")], self.zone, 1)
+      place.file.write(told.texts, [lines[0].ns])
+    }
+    self.places[i] = place
+    self.count_lost(i, lost, why)
+  }
+
+  // Told once on the error output, until the destination works again.
+  private var fn count_lost(self, i: Int, lost: Int, why: String) {
+    if lost > 0 and self.places[i].lost == 0 {
+      levels.say("{why}. Its lines are lost until it works again (this is said once)")
+    }
+    self.stats.lost += lost
+    self.places[i].lost = lost == 0 ? 0 : self.places[i].lost + lost
+  }
+
+  // ------------------------------------------------------------ destinations of the program's own
+
+  private var fn leave_for(self, i: Int, lines: List[Said]) {
+    if self.places[i].waiting_lines + lines.len() > self.setup.numbers.waiting {
+      self.count_lost(i, lines.len(), "a destination is too slow: more than {self.setup.numbers.waiting} lines wait for it")
+      return
+    }
+    var entries: List[log.Entry] = []
+    for l in lines {
+      entries.push(entry_of(l, self.zone))
+    }
+    self.places[i].waiting.push(entries)
+    self.places[i].waiting_lines += entries.len()
+    self.hand_over(i)
+  }
+
+  // Gives it the next lines that wait, once it's done with the last ones.
+  private var fn hand_over(self, i: Int) {
+    let place = self.places[i]
+    if place.busy or place.waiting.len() == 0 {
+      return
+    }
+    let entries = place.waiting[0]
+    match place.target.to {
+      Own(own) -> {
+        spawn deliver(own, entries, i, self.inbox)
+      }
+      _ -> {}
+    }
+    self.places[i].waiting.remove_at(0)
+    self.places[i].waiting_lines -= entries.len()
+    self.places[i].busy = true
+  }
+}
+
+// What a destination shows, and its clock after that.
+type Shown {
+  texts: List[String]
+  clock: shape.Clock
+}
+
+private fn shown(place: Open, lines: List[Said], zone: time.Zone?, patience: Int) -> Shown {
+  var clock = place.clock
+  var texts: List[String] = []
+  match place.target.form {
+    People -> for l in lines {
+      clock.set(l.ns)
+      texts.push(shape.people_line(place.look, clock, l.level, l.part, l.message, l.body))
+    }
+    JsonLines -> for l in lines {
+      clock.set(l.ns)
+      texts.push(shape.json_line(place.look, clock, l.level, l.part, l.message, l.body, l.odd))
+    }
+    Logfmt -> for l in lines {
+      clock.set(l.ns)
+      texts.push(shape.logfmt_line(place.look, clock, l.level, l.part, l.message, l.body))
+    }
+    Yours(make) -> {
+      var entries: List[log.Entry] = []
+      for l in lines {
+        entries.push(entry_of(l, zone))
+      }
+      match tried(fn() => all_made(make, entries), patience) {
+        some(made) -> texts = made
+        none -> {
+          levels.say("a form of the program's own failed: these lines are written as JSON")
+          for l in lines {
+            clock.set(l.ns)
+            texts.push(shape.json_line(place.look, clock, l.level, l.part, l.message, l.body, l.odd))
+          }
+        }
+      }
+    }
+  }
+  Shown(texts, clock)
+}
+
+private fn all_made(make: fn(log.Entry) -> String, entries: List[log.Entry]) -> List[String] {
+  var texts: List[String] = []
+  for e in entries {
+    texts.push(make(e) + "\n")
+  }
+  texts
+}
+
+// ================================================================ one line
+
+// The line as every destination may show it: nothing too long, nothing secret,
+// and the values that are on every line of the program.
+private fn prepared(line: Said, s: log.Setup, skipped: Int) -> Said {
+  var l = line
+  if skipped > 0 {
+    l.body = shape.added(l.body, "skipped", "{skipped}")
+  }
+  l.message = shape.shortened(l.message, s.numbers.longest)
+  l.body = shape.shortened_values(l.body, s.numbers.longest)
+  if l.odd {
+    l.body = shape.hidden(l.body, s.secrets)
+  }
+  if s.fixed.body != "" {
+    l.body = s.fixed.body + l.body
+    l.odd = l.odd or s.fixed.odd
+  }
+  l
+}
+
+// A line of the log itself.
+private fn note(message: String) -> Said {
+  Said(time.now().ns, levels.WARN, "log", message, "", false, 0, "", none)
+}
+
+fn entry_of(l: Said, zone: time.Zone?) -> log.Entry {
+  shape.entry(l.ns, zone, l.level, l.part, l.message, l.body)
+}
+
+private fn said_of(e: log.Entry) -> Said {
+  let level = levels.number(e.level) ?? levels.INFO
+  Said(e.time.ns, level, e.part, e.message, shape.body_of(e.fields), true, 0, "", none)
+}
+
+// The lines after the program's own function (Setup.through); as they were when
+// it fails.
+private fn changed(lines: List[Said], change: fn(log.Entry) -> log.Entry?, zone: time.Zone?, patience: Int) -> List[Said] {
+  var entries: List[log.Entry] = []
+  for l in lines {
+    entries.push(entry_of(l, zone))
+  }
+  match tried(fn() => all_changed(change, entries), patience) {
+    some(kept) -> {
+      var out: List[Said] = []
+      for e in kept {
+        out.push(said_of(e))
+      }
+      out
+    }
+    none -> {
+      levels.say("the function given to `through` failed: these lines are written as they were")
+      lines
+    }
+  }
+}
+
+private fn all_changed(change: fn(log.Entry) -> log.Entry?, entries: List[log.Entry]) -> List[log.Entry] {
+  var out: List[log.Entry] = []
+  for e in entries {
+    match change(e) {
+      some(kept) -> out.push(kept)
+      none -> {}
+    }
+  }
+  out
+}
+
+// ================================================================ the program's own functions
+
+/*
+  Runs a function of the program's in a process of its own: when it crashes, or
+  takes longer than `ms`, the log goes on without its answer.
+*/
+private fn tried[T](work: fn() -> T, ms: Int) -> T? {
+  let out: Channel[T] = channel(1)
+  let p = spawn answer_with(work, out)
+  match p.wait_within(ms) {
+    some(_) -> {}
+    none -> p.stop()
+  }
+  out.receive_within(0).value()
+}
+
+private fn answer_with[T](work: fn() -> T, out: Channel[T]) {
+  out.send(work())
+}
+
+// Gives the lines to a destination, and tells the writer how it went.
+private fn deliver(place: log.Place, lines: List[log.Entry], index: Int, inbox: Channel[Sent]) {
+  let failed: Channel[String] = channel(1)
+  let p = spawn hand(place, lines, failed)
+  let why = match p.wait() {
+    Finished -> failed.receive() ?? ""
+    Crashed(message) -> "a destination crashed: {message}"
+    Stopped(reason) -> "a destination was stopped: {reason}"
+  }
+  inbox.send(Ready(index, why == "" ? 0 : lines.len(), why))
+}
+
+private fn hand(place: log.Place, lines: List[log.Entry], failed: Channel[String]) {
+  let done: ! = place.write(lines)
+  match done {
+    ok -> failed.send("")
+    err(e) -> failed.send("a destination failed: {e.message}")
+  }
+}
+
+// ================================================================ the writer's process
+
+private fn write_all(s: log.Setup, id: String) {
+  let inbox: Channel[Sent] = channel_named(id)
+  var w = opened(s, id, inbox)
+  while true {
+    let first = w.retired and not w.is_busy() ? inbox.receive_within(QUIET).value() : inbox.receive()
+    match first {
+      some(sent) -> w.take(sent)
+      none -> return
+    }
+    // What came meanwhile goes out together.
+    var more = true
+    while more and w.batch.len() < s.numbers.batch {
+      match inbox.receive_within(0) {
+        Message(sent) -> w.take(sent)
+        _ -> more = false
+      }
+    }
+    w.finish()
+  }
+}
+
+// How long a writer that was replaced waits for lines still on their way (ms).
+let QUIET = 10_000
+
+private fn opened(s: log.Setup, id: String, inbox: Channel[Sent]) -> Writer {
+  var zone: time.Zone? = none
+  if s.zone_name != "UTC" {
+    match time.zone(s.zone_name) {
+      ok(z) -> zone = z
+      err(e) -> levels.say("{e.message}. The time is written in UTC")
+    }
+  }
+  var setup = s
+  setup.fixed.body = shape.hidden(s.fixed.body, s.secrets)
+  var w = Writer(setup, id, zone, inbox, log.Stats())
+  let filters = filters_of(s)
+  for i in 0..s.targets.len() {
+    w.places.push(open(s.targets[i], filters[i], zone))
+  }
+  let cell: Channel[String] = channel_named(id + ".levels")
+  match cell.receive_within(0) {
+    Message(wanted) -> w.set_levels(wanted)
+    _ -> {}
+  }
+  w.see_who_takes_all()
+  w
+}
+
+private fn open(target: log.Target, filter: levels.Filter, zone: time.Zone?) -> Open {
+  var t = target
+  if t.time == "" {
+    t.names["timestamp"] = ""
+  }
+  let clock = shape.clock(t.time, zone)
+  let look = shape.look(t, wants_color(t), clock.is_number())
+  Open(t, filter, false, look, clock, files.State(t.files, zone))
+}
+
+/*
+  Colors? For "auto": never with NO_COLOR (https://no-color.org) or TERM=dumb,
+  always with FORCE_COLOR or CLICOLOR_FORCE, else on a terminal. Never in a
+  file, unless asked with "always".
+*/
+private fn wants_color(t: log.Target) -> Bool {
+  if t.color != "auto" {
+    return t.color == "always"
+  }
+  let on_terminal = match t.to {
+    Screen -> io.errors_are_terminal()
+    Output -> io.output_is_terminal()
+    _ -> return false
+  }
+  if (variable("NO_COLOR") ?? "") != "" or (variable("TERM") ?? "") == "dumb" {
+    return false
+  }
+  let forced = variable("FORCE_COLOR") ?? variable("CLICOLOR_FORCE") ?? "0"
+  forced != "0" or on_terminal
+}
+
+// ================================================================ in tests
+
+fn is_faking() -> Bool {
+  match process.get(FAKING) {
+    some(_) -> true
+    none -> false
+  }
+}
+
+// Lines go to memory from here on. Gives the ticket there was.
+fn start_fake() -> String {
+  let before = process.get(TICKET) ?? ""
+  let cell = take_current()
+  cell.put_back(cell.ticket)
+  process.put(TICKET, start(log.Setup([log.Target(to: log.Memory, wanted: "debug")])))
+  process.put(FAKING, (process.get(FAKING) ?? "") + "x")
+  before
+}
+
+fn fake_lines() -> List[log.Entry] {
+  if not is_faking() {
+    panic("nothing is kept: call log.fake() first")
+  }
+  let t = ticket()
+  let answer: Channel[List[log.Entry]] = channel(1)
+  inbox_of(t).send(Show(answer))
+  answer.receive() ?? []
+}
+
+// Back to the ticket there was; "" for the program's.
+fn end_fake(before: String) {
+  let t = process.get(TICKET) ?? ""
+  process.unregister(t)
+  inbox_of(t).send(Retire)
+  process.put(TICKET, before)
+  if before == "" {
+    process.remove(TICKET)
+  }
+  // Inside another fake, that one goes on.
+  let depth = process.get(FAKING) ?? ""
+  if before == "" or depth.len() < 2 {
+    process.remove(FAKING)
+  } else {
+    process.put(FAKING, depth.slice(1, depth.len()))
+  }
+}
+
+// ================================================================ a line as text
+
+private fn one_text(e: log.Entry, t: log.Target) -> String {
+  let place = open(t, levels.Filter(), e.time.zone)
+  let text = shown(place, [said_of(e)], e.time.zone, 1).texts[0]
+  text.slice(0, text.len() - 1)
+}
+
+fn as_text(e: log.Entry) -> String {
+  one_text(e, log.Target(to: log.Screen, color: "never"))
+}
+
+fn as_json(e: log.Entry) -> String {
+  one_text(e, log.Target(to: log.Screen, form: log.JsonLines, time: shape.ISO))
+}

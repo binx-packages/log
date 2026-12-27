@@ -1,0 +1,1059 @@
+/*
+  log: the everyday log of a program, on the screen and in files.
+
+    import log
+
+    fn main() -> ! {
+      log.setup(log.to_screen().and(log.to_file("storage/app.log").daily(14)))
+
+      log.info("order placed")
+      log.with("order", 1437).with("city", "Laval").info("order placed")
+      log.part("db").debug("connected")
+    }
+
+  In this file: writing a line, what every line carries, setting it up, and
+  reading lines in a test. The rest is in levels.bx (which lines are wanted),
+  shape.bx (what they look like), files.bx (new files, old files) and writer.bx
+  (the process that writes them).
+*/
+
+import levels
+import math
+import os
+import process
+import shape
+import time
+import writer
+
+// ================================================================ writing a line
+
+fn debug(message: String) {
+  writer.put(Line(), levels.DEBUG, message)
+}
+
+fn info(message: String) {
+  writer.put(Line(), levels.INFO, message)
+}
+
+fn notice(message: String) {
+  writer.put(Line(), levels.NOTICE, message)
+}
+
+fn warn(message: String) {
+  writer.put(Line(), levels.WARN, message)
+}
+
+// An error. (`error` alone is a word of BinX, so a package can't have it.)
+fn err(message: String) {
+  writer.put(Line(), levels.ERROR, message)
+}
+
+fn critical(message: String) {
+  writer.put(Line(), levels.CRITICAL, message)
+}
+
+// A line at a level that comes as text: log.at("warn", "slow").
+fn at(level: String, message: String) {
+  Line().at(level, message)
+}
+
+// A failure, at "error": its message, its kind, and its fields.
+fn failure(e: Error) {
+  Line().failure(e)
+}
+
+// A last line, at "critical", and the program ends with exit code 1.
+fn fatal(message: String) {
+  Line().fatal(message)
+}
+
+// Would a line at this level be written? For values that take work to make.
+fn enabled(level: String) -> Bool {
+  Line().enabled(level)
+}
+
+// ================================================================ a line with more
+
+/*
+  A line being made: values, the part of the program it's from, how often it
+  may come. Nothing is written before its last step, the level. It can be kept
+  and used many times: `let db = log.part("db")`.
+*/
+type Line {
+  // What's been given so far, as `shape` keeps it. Use the functions below.
+  from: String = ""
+  body: String = ""
+  odd: Bool = false
+  // How often: 0 always, -1 once, above 0 once in so many ms, below -1 one of
+  // so many. `counted_as` is what's counted, or "" for the message.
+  often: Int = 0
+  counted_as: String = ""
+
+  // A value beside the message. Any value: a number, a text, a list, a type.
+  fn with(self, name: String, value: Json) -> Line {
+    Line(
+      self.from,
+      shape.added(self.body, name, value),
+      self.odd or shape.is_odd(name, value),
+      self.often,
+      self.counted_as
+    )
+  }
+
+  // Every field of a type, or every key of a Map, as a value of its own.
+  fn with_all(self, values: Json) -> Line {
+    if values.byte(0) != 123 {
+      return self.with("value", values)
+    }
+    var l = self
+    l.body = self.body + shape.inside_of(values)
+    l.odd = true
+    l
+  }
+
+  // Which part of the program says it: "db", or "db.pool" for a part of it.
+  fn part(self, name: String) -> Line {
+    var l = self
+    l.from = name
+    l
+  }
+
+  // Only the first time this message comes.
+  fn once(self) -> Line {
+    self.how_often(-1)
+  }
+
+  // At most once in so many milliseconds. The next one says how many were
+  // left out.
+  fn every(self, ms: Int) -> Line {
+    self.how_often(ms > 0 ? ms : 0)
+  }
+
+  // The first one, then one of every n.
+  fn one_in(self, n: Int) -> Line {
+    self.how_often(n > 1 ? -n : 0)
+  }
+
+  // What once, every and one_in count together, when the message changes from
+  // line to line.
+  fn by(self, key: String) -> Line {
+    var l = self
+    l.counted_as = key
+    l
+  }
+
+  private fn how_often(self, often: Int) -> Line {
+    var l = self
+    l.often = often
+    l
+  }
+
+  fn debug(self, message: String) {
+    writer.put(self, levels.DEBUG, message)
+  }
+
+  fn info(self, message: String) {
+    writer.put(self, levels.INFO, message)
+  }
+
+  fn notice(self, message: String) {
+    writer.put(self, levels.NOTICE, message)
+  }
+
+  fn warn(self, message: String) {
+    writer.put(self, levels.WARN, message)
+  }
+
+  fn error(self, message: String) {
+    writer.put(self, levels.ERROR, message)
+  }
+
+  // The same as `error`, by the name log.err has.
+  fn err(self, message: String) {
+    writer.put(self, levels.ERROR, message)
+  }
+
+  fn critical(self, message: String) {
+    writer.put(self, levels.CRITICAL, message)
+  }
+
+  fn at(self, level: String, message: String) {
+    writer.put(self, levels.number_or(level, levels.INFO), message)
+  }
+
+  fn failure(self, e: Error) {
+    var l = self.with("kind", kind_name(e))
+    if e.fields.len() > 0 {
+      l = l.with("fields", e.fields)
+    }
+    l.error(e.message)
+  }
+
+  fn fatal(self, message: String) {
+    self.critical(message)
+    flush()
+    os.exit(1)
+  }
+
+  fn enabled(self, level: String) -> Bool {
+    writer.is_wanted(self.from, levels.number_or(level, levels.INFO))
+  }
+}
+
+fn with(name: String, value: Json) -> Line {
+  Line().with(name, value)
+}
+
+fn with_all(values: Json) -> Line {
+  Line().with_all(values)
+}
+
+fn part(name: String) -> Line {
+  Line(from: name)
+}
+
+fn once() -> Line {
+  Line(often: -1)
+}
+
+fn every(ms: Int) -> Line {
+  Line().every(ms)
+}
+
+fn one_in(n: Int) -> Line {
+  Line().one_in(n)
+}
+
+private fn kind_name(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// ================================================================ on every line
+
+/*
+  A value on every line of this process from now on, and of the processes it
+  starts from now on: the number of a request, the customer. The same name
+  again replaces it.
+*/
+fn share(name: String, value: Json) {
+  let before = shared()
+  let odd = before.odd or shape.is_odd(name, value)
+  let body = shape.added(body_without(before.body, name), name, value)
+  process.put(writer.SHARED, "{odd ? 1 : 0}{body}")
+}
+
+// Takes a shared value off this process's lines.
+fn forget(name: String) {
+  let before = shared()
+  process.put(writer.SHARED, "{before.odd ? 1 : 0}{body_without(before.body, name)}")
+}
+
+// Takes them all off.
+fn forget_all() {
+  process.remove(writer.SHARED)
+}
+
+private fn shared() -> Line {
+  let kept = process.get(writer.SHARED) ?? "0"
+  Line(body: kept.slice(1, kept.len()), odd: kept.byte(0) == 49)
+}
+
+private fn body_without(body: String, name: String) -> String {
+  var left: List[Field] = []
+  for f in shape.fields_of(body) {
+    if f.name != name {
+      left.push(f)
+    }
+  }
+  shape.body_of(left)
+}
+
+// ================================================================ a web request
+
+/*
+  One line for a request, with its method, path, status and time, whatever
+  server is asked: this package doesn't know http. The README has the six lines
+  that join the two.
+*/
+type Request {
+  id: String
+  method: String
+  path: String
+  started: Int
+  line: Line = Line()
+
+  // The answer went out with this status: "error" from 500 on, else "info".
+  fn done(self, status: Int) {
+    let ms = (time.now().ns - self.started) / 1_000_000
+    let l = self.line.with("method", self.method).with("path", self.path).with("status", status).with("ms", ms)
+    let message = "{self.method} {self.path}"
+    if status >= 500 {
+      l.error(message)
+    } else {
+      l.info(message)
+    }
+  }
+
+  // It failed: the status BinX's server gives for that kind of failure.
+  fn failed(self, e: Error) {
+    var r = self
+    r.line = self.line.with("failure", e.message)
+    r.done(status_of(e))
+  }
+}
+
+/*
+  Starts the clock of a request, and shares its id as "request" with every line
+  it leads to. `id` is the one that came with it (X-Request-Id), kept when it's
+  letters, digits, - _ and . up to 64 of them, or else a new one is made.
+*/
+fn request(method: String, path: String, id: String) -> Request {
+  let kept = is_id(id) ? id : new_id()
+  share("request", kept)
+  Request(kept, method, path, time.now().ns)
+}
+
+private fn is_id(id: String) -> Bool {
+  for i in 0..id.len() {
+    let b = id.byte(i)
+    let letter = (b | 32) >= 97 and (b | 32) <= 122
+    let other = (b >= 48 and b <= 57) or b == 45 or b == 46 or b == 95
+    if not letter and not other {
+      return false
+    }
+  }
+  id != "" and id.len() <= 64
+}
+
+private fn new_id() -> String {
+  let letters = "0123456789abcdefghijklmnopqrstuvwxyz"
+  var id = ""
+  for _i in 0..16 {
+    let n = math.random_int(0, 35)
+    id += letters.slice(n, n + 1)
+  }
+  id
+}
+
+private fn status_of(e: Error) -> Int {
+  match e.kind {
+    NotFound -> 404
+    Invalid -> 422
+    Unauthorized -> 401
+    Forbidden -> 403
+    Conflict -> 409
+    Unavailable -> 503
+    Failed -> 500
+  }
+}
+
+// ================================================================ where lines go
+
+// A line as your own form, your own destination and tests get it.
+type Entry {
+  time: time.Time
+  level: String
+  part: String
+  message: String
+  fields: List[Field] = []
+
+  // The value called `name`, as a person reads it: 1437, Laval.
+  fn text(self, name: String) -> String? {
+    for f in self.fields {
+      if f.name == name {
+        return f.text()
+      }
+    }
+    none
+  }
+
+  // The line with one value more, or another one in its place.
+  fn with(self, name: String, value: Json) -> Entry {
+    var e = self.without(name)
+    e.fields.push(Field(name, value))
+    e
+  }
+
+  // The line without the value called `name`.
+  fn without(self, name: String) -> Entry {
+    var e = self
+    e.fields = []
+    for f in self.fields {
+      if f.name != name {
+        e.fields.push(f)
+      }
+    }
+    e
+  }
+}
+
+// A value of a line: its name, and what it is as JSON.
+type Field {
+  name: String
+  json: String
+
+  fn text(self) -> String {
+    shape.plain(self.json)
+  }
+}
+
+/*
+  A destination of your own: a table, a chat, a service. It gets the lines a
+  few at a time, in a process of its own, so a slow one doesn't hold the program
+  up. When it fails, those lines are counted as lost.
+*/
+interface Place {
+  fn write(self, lines: List[Entry]) -> !
+}
+
+enum Where {
+  Screen
+  Output
+  File
+  Own(place: Place)
+  Memory
+}
+
+enum Form {
+  People
+  JsonLines
+  Logfmt
+  Yours(make: fn(Entry) -> String)
+}
+
+// The files of one destination.
+type Files {
+  path: String = ""
+  // "", "hour", "day", "week" or "month": how often a new one starts.
+  every: String = ""
+  most_bytes: Int = 0
+  // What's kept: so many files, so many days, so many bytes. 0: all.
+  keep: Int = 0
+  keep_days: Int = 0
+  keep_bytes: Int = 0
+  compress: Bool = false
+  sync: Bool = false
+}
+
+// A destination and its settings.
+type Target {
+  to: Where
+  wanted: String = ""
+  below: Int = 7
+  form: Form = People
+  time: String = "YYYY-MM-DD HH:mm:ss.SSS"
+  color: String = "auto"
+  palette: Map[String, String] = {}
+  names: Map[String, String] = {}
+  level_names: Map[String, String] = {}
+  files: Files = Files()
+}
+
+// The numbers behind it all. Few programs need others.
+type Limits {
+  // The longest message, and the longest value, in bytes.
+  longest: Int = 100_000
+  // How many lines go out in one write, at most.
+  batch: Int = 1_000
+  // How long a line waits to be written, in ms, before the program goes on.
+  patience: Int = 5_000
+  // How many messages once, every, one_in and sample remember.
+  remembered: Int = 10_000
+  // How many lines may wait for a destination of your own.
+  waiting: Int = 10_000
+}
+
+/*
+  Destinations and settings, for `setup`. A setting is for every destination
+  to its left:
+
+    log.to_screen().level("warn").and(log.to_file("app.log").json())
+
+  gives the level to the screen, and JSON to the screen and the file; put
+  log.to_file("app.log").json() first, or in its own parentheses as here, to give it to
+  one.
+*/
+type Setup {
+  targets: List[Target]
+  zone_name: String = "UTC"
+  fixed: Line = Line()
+  secrets: List[String] = shape.SECRETS
+  queue: Int = 0
+  drops: Bool = false
+  waits: Int = 1
+  first: Int = 0
+  then_one_in: Int = 0
+  sample_ms: Int = 1_000
+  change: (fn(Entry) -> Entry?)? = none
+  numbers: Limits = Limits()
+  problems: List[String] = []
+
+  // These destinations, and those of `other`.
+  fn and(self, other: Setup) -> Setup {
+    var s = self
+    for t in other.targets {
+      s.targets.push(t)
+    }
+    for p in other.problems {
+      s.problems.push(p)
+    }
+    s
+  }
+
+  private fn each(self, change: fn(Target) -> Target) -> Setup {
+    var s = self
+    s.targets = []
+    for t in self.targets {
+      s.targets.push(change(t))
+    }
+    s
+  }
+
+  private fn each_file(self, change: fn(Files) -> Files) -> Setup {
+    self.each(
+      fn(t: Target) -> Target {
+        var n = t
+        n.files = change(t.files)
+        n
+      }
+    )
+  }
+
+  // ------------------------------------------------------------ which lines
+
+  // The least serious level written, and those of some parts:
+  // "info,db=debug,http=off". After a /, a text the message must have.
+  fn level(self, wanted: String) -> Setup {
+    self.each(
+      fn(t: Target) -> Target {
+        var n = t
+        n.wanted = wanted
+        n
+      }
+    )
+  }
+
+  // The level the variable `name` gives, or `other` when it isn't set. Without
+  // any level, a destination reads LOG, or else takes "info".
+  fn level_from(self, name: String, other: String) -> Setup {
+    self.level(writer.variable(name) ?? other)
+  }
+
+  // Only the lines less serious than this: .below("warn").
+  fn below(self, level: String) -> Setup {
+    self.each(
+      fn(t: Target) -> Target {
+        var n = t
+        n.below = levels.number_or(level, levels.OFF)
+        n
+      }
+    )
+  }
+
+  // Of the same message, the first `first` each second, then one of every
+  // `then_one_in` (0: none of them).
+  fn sample(self, first: Int, then_one_in: Int) -> Setup {
+    var s = self
+    s.first = first
+    s.then_one_in = then_one_in
+    s
+  }
+
+  // Another time than a second for `sample`.
+  fn sample_each(self, ms: Int) -> Setup {
+    var s = self
+    s.sample_ms = ms
+    s
+  }
+
+  // Every line goes through `f` first: it gives the line, changed or not, or
+  // none to leave it out.
+  fn through(self, f: fn(Entry) -> Entry?) -> Setup {
+    var s = self
+    s.change = f
+    s
+  }
+
+  // ------------------------------------------------------------ what they look like
+
+  private fn form(self, form: Form, time: String) -> Setup {
+    self.each(
+      fn(t: Target) -> Target {
+        var n = t
+        n.form = form
+        n.time = time
+        n
+      }
+    )
+  }
+
+  // One JSON object a line, for the programs that read logs.
+  fn json(self) -> Setup {
+    self.form(JsonLines, shape.ISO)
+  }
+
+  // name=value words, as Go's logfmt.
+  fn logfmt(self) -> Setup {
+    self.form(Logfmt, shape.ISO)
+  }
+
+  // A form of your own. The line break at the end is added.
+  fn form_by(self, make: fn(Entry) -> String) -> Setup {
+    self.form(Yours(make), shape.ISO)
+  }
+
+  // How the time is written: a layout like "HH:mm:ss", "iso", "unix",
+  // "unix_ms", "unix_ns", or "" for none.
+  fn time(self, layout: String) -> Setup {
+    self.each(
+      fn(t: Target) -> Target {
+        var n = t
+        n.time = layout
+        n
+      }
+    )
+  }
+
+  // Whose time: "America/Montreal", "Local". Also for the names of files.
+  fn zone(self, name: String) -> Setup {
+    var s = self
+    s.zone_name = name
+    s
+  }
+
+  // Colors: "auto" (on a terminal), "always" or "never".
+  fn color(self, when: String) -> Setup {
+    self.each(
+      fn(t: Target) -> Target {
+        var n = t
+        n.color = when
+        n
+      }
+    )
+  }
+
+  // Other colors, by level, or for "time", "part" and "name": the codes
+  // between ESC[ and m. {"info": "34"} is a blue "info".
+  fn colors(self, palette: Map[String, String]) -> Setup {
+    self.each(
+      fn(t: Target) -> Target {
+        var n = t
+        n.palette = palette
+        n
+      }
+    )
+  }
+
+  // Other names for "timestamp", "level", "message" and "part" in JSON and
+  // logfmt; "" leaves one out.
+  fn names(self, names: Map[String, String]) -> Setup {
+    self.each(
+      fn(t: Target) -> Target {
+        var n = t
+        n.names = names
+        n
+      }
+    )
+  }
+
+  // Other words for the levels: {"warn": "WARNING"}.
+  fn level_names(self, names: Map[String, String]) -> Setup {
+    self.each(
+      fn(t: Target) -> Target {
+        var n = t
+        n.level_names = names
+        n
+      }
+    )
+  }
+
+  // A value on every line of the program.
+  fn with(self, name: String, value: Json) -> Setup {
+    var s = self
+    s.fixed = self.fixed.with(name, value)
+    s
+  }
+
+  // The names whose values are hidden, instead of log.SECRETS: the ends of
+  // them, like "password". An empty list hides nothing.
+  fn hide(self, names: List[String]) -> Setup {
+    var s = self
+    s.secrets = []
+    for n in names {
+      s.secrets.push(shape.bare_name(n))
+    }
+    s
+  }
+
+  // ------------------------------------------------------------ files
+
+  // A new file each day, app-2026-12-27.log, and the last `keep` of them
+  // stay (0: all).
+  fn daily(self, keep: Int) -> Setup {
+    self.new_file("day", keep)
+  }
+
+  fn hourly(self, keep: Int) -> Setup {
+    self.new_file("hour", keep)
+  }
+
+  // A new one each Monday, with its date.
+  fn weekly(self, keep: Int) -> Setup {
+    self.new_file("week", keep)
+  }
+
+  fn monthly(self, keep: Int) -> Setup {
+    self.new_file("month", keep)
+  }
+
+  private fn new_file(self, every: String, keep: Int) -> Setup {
+    self.each_file(
+      fn(f: Files) -> Files {
+        var n = f
+        n.every = every
+        n.keep = keep
+        n
+      }
+    )
+  }
+
+  // A new file when this one would pass `size`: "100 MB". The full one gets the
+  // time in its name.
+  fn max_size(self, size: String) -> Setup {
+    let bytes = bytes_of(size)
+    self.checked_size(size, bytes).each_file(
+      fn(f: Files) -> Files {
+        var n = f
+        n.most_bytes = bytes ?? 0
+        n
+      }
+    )
+  }
+
+  // So many files stay, the one being written included.
+  fn keep(self, files: Int) -> Setup {
+    self.each_file(
+      fn(f: Files) -> Files {
+        var n = f
+        n.keep = files
+        n
+      }
+    )
+  }
+
+  // Files older than this go.
+  fn keep_days(self, days: Int) -> Setup {
+    self.each_file(
+      fn(f: Files) -> Files {
+        var n = f
+        n.keep_days = days
+        n
+      }
+    )
+  }
+
+  // The oldest go when all of them together pass `size`.
+  fn keep_size(self, size: String) -> Setup {
+    let bytes = bytes_of(size)
+    self.checked_size(size, bytes).each_file(
+      fn(f: Files) -> Files {
+        var n = f
+        n.keep_bytes = bytes ?? 0
+        n
+      }
+    )
+  }
+
+  private fn checked_size(self, size: String, bytes: Int?) -> Setup {
+    match bytes {
+      some(_) -> self
+      none -> {
+        var s = self
+        s.problems.push("\"{size}\" isn't a size (like \"100 MB\"): there is no limit")
+        s
+      }
+    }
+  }
+
+  // Old files are packed with gzip.
+  fn compress(self) -> Setup {
+    self.each_file(
+      fn(f: Files) -> Files {
+        var n = f
+        n.compress = true
+        n
+      }
+    )
+  }
+
+  // Waits until the lines are really on the disk, safe from a power cut. The
+  // disk takes some milliseconds each time.
+  fn sync(self) -> Setup {
+    self.each_file(
+      fn(f: Files) -> Files {
+        var n = f
+        n.sync = true
+        n
+      }
+    )
+  }
+
+  // ------------------------------------------------------------ waiting or not
+
+  // The program doesn't wait for its lines: up to `lines` of them wait to be
+  // written while it goes on. End with log.flush(), or run it with log.run.
+  fn queued(self, lines: Int) -> Setup {
+    var s = self
+    s.queue = lines
+    s.waits = levels.ERROR
+    s
+  }
+
+  // When the queue is full, lines are left out and counted, instead of waiting
+  // for room.
+  fn or_drop(self) -> Setup {
+    var s = self
+    s.drops = true
+    s
+  }
+
+  // With a queue, the lines from this level on are waited for all the same,
+  // with everything before them. "error" when nothing is said.
+  fn wait_from(self, level: String) -> Setup {
+    var s = self
+    s.waits = levels.number_or(level, levels.ERROR)
+    s
+  }
+
+  fn limits(self, limits: Limits) -> Setup {
+    var s = self
+    s.numbers = limits
+    s
+  }
+}
+
+private fn only(target: Target) -> Setup {
+  Setup([target])
+}
+
+// The screen, by the error output, so `app > file` has only what the program
+// prints.
+fn to_screen() -> Setup {
+  only(Target(Screen))
+}
+
+// The usual output, where `print` writes.
+fn to_output() -> Setup {
+  only(Target(Output))
+}
+
+// The end of a file. Folders that are missing are made.
+fn to_file(path: String) -> Setup {
+  only(Target(to: File, files: Files(path: path)))
+}
+
+// A destination of your own.
+fn to(place: Place) -> Setup {
+  only(Target(to: Own(place), time: shape.ISO))
+}
+
+// "100 MB" in bytes; none when it isn't a size.
+private fn bytes_of(size: String) -> Int? {
+  let text = size.trim().upper()
+  var end = 0
+  while end < text.len() and text.byte(end) >= 48 and text.byte(end) <= 57 {
+    end++
+  }
+  let n = text.slice(0, end).to_int() ?? 0
+  let unit = match text.slice(end, text.len()).trim() {
+    "" -> 1
+    "B" -> 1
+    "K" -> 1 << 10
+    "KB" -> 1 << 10
+    "M" -> 1 << 20
+    "MB" -> 1 << 20
+    "G" -> 1 << 30
+    "GB" -> 1 << 30
+    _ -> 0
+  }
+  if n == 0 or unit == 0 or n > 1_000_000_000 {
+    return none
+  }
+  n * unit
+}
+
+// ================================================================ the whole program
+
+/*
+  How this program logs, from now on, in every process. Call it once, first
+  thing in `main`. Without it, a program logs for people on the screen, from
+  "info" on, or what the variable LOG says.
+*/
+fn setup(s: Setup) {
+  writer.replace(s)
+}
+
+/*
+  Another level, or levels, while the program runs: every process follows, also
+  those started before. "" goes back to what `setup` said.
+*/
+fn level(wanted: String) {
+  writer.change_level(wanted)
+}
+
+// Waits until every line given so far is written, also by your own
+// destinations. False when that took longer than the patience in Limits.
+@ignorable
+fn flush() -> Bool {
+  writer.flush()
+}
+
+// What became of the lines so far.
+type Stats {
+  // Taken, and given to every destination that wanted them.
+  lines: Int = 0
+  // Left out by sample, once, every, one_in and through.
+  left_out: Int = 0
+  // Left out because the queue was full.
+  dropped: Int = 0
+  // Lost by a destination that couldn't write: a full disk.
+  lost: Int = 0
+}
+
+fn stats() -> Stats {
+  writer.stats()
+}
+
+/*
+  Runs the program's work, and writes every line before it ends, however it
+  ends: with a queue, the way to lose nothing.
+
+    fn main() -> ! {
+      log.setup(log.to_file("storage/app.log").queued(8_000))
+      log.run(work)
+    }
+
+  When the work fails or crashes, that is the last line.
+*/
+fn run(work: fn() -> !) -> ! {
+  let ended: Channel[!] = channel(1)
+  let p = spawn work_to(work, ended)
+  match p.wait() {
+    Finished -> {}
+    Crashed(message) -> {
+      critical("the program crashed: {message}")
+      flush()
+      return error("the program crashed: {message}")
+    }
+    Stopped(reason) -> {
+      critical("the program was stopped: {reason}")
+      flush()
+      return error("the program was stopped: {reason}")
+    }
+  }
+  for result in ended {
+    result catch e {
+      failure(e)
+      flush()
+      return e
+    }
+  }
+  flush()
+}
+
+private fn work_to(work: fn() -> !, ended: Channel[!]) {
+  let result: ! = work()
+  ended.send(result)
+  ended.close()
+}
+
+// ================================================================ tests
+
+/*
+  The lines `work` writes, and the processes it starts, from "debug" on.
+  Nothing goes to the screen or to files.
+
+    let lines = log.captured(fn() { place_order() })
+    assert_eq(lines[0].message, "order placed")
+*/
+fn captured(work: fn()) -> List[Entry] {
+  let before = writer.start_fake()
+  work()
+  let lines = writer.fake_lines()
+  writer.end_fake(before)
+  lines
+}
+
+// From now on this process, and those it starts, log only to memory: a test
+// asks `logged` or the asserts below. `setup` and `level` do nothing then.
+fn fake() {
+  let _ = writer.start_fake()
+}
+
+// The lines since `fake`.
+fn logged() -> List[Entry] {
+  writer.fake_lines()
+}
+
+// Back to the real log.
+fn stop_faking() {
+  writer.end_fake("")
+}
+
+// Fails the test unless a line at this level has this text in its message.
+fn assert_logged(level: String, text: String) {
+  assert(has_line(level, text), "no {level} line says \"{text}\". {all_lines()}")
+}
+
+fn assert_not_logged(level: String, text: String) {
+  assert(not has_line(level, text), "a {level} line says \"{text}\"")
+}
+
+fn assert_nothing_logged() {
+  assert(logged().len() == 0, "something was logged. {all_lines()}")
+}
+
+private fn has_line(level: String, text: String) -> Bool {
+  let wanted = levels.NAMES[levels.number_or(level, levels.INFO)]
+  for e in logged() {
+    if e.level == wanted and e.message.contains(text) {
+      return true
+    }
+  }
+  false
+}
+
+private fn all_lines() -> String {
+  var all: List[String] = []
+  for e in logged() {
+    all.push("{e.level}: {e.message}")
+  }
+  all.len() == 0 ? "Nothing was logged." : "Logged: {all.join(", ")}"
+}
+
+// ================================================================ for your own forms
+
+// `text` on one line and safe to show: line breaks and codes that move the
+// cursor are written out.
+fn clean(text: String) -> String {
+  shape.clean(text)
+}
+
+// A line for people, without colors, as the screen shows it: for a
+// destination or a form of your own that wants the usual text.
+fn as_text(e: Entry) -> String {
+  writer.as_text(e)
+}
+
+// A line as JSON.
+fn as_json(e: Entry) -> String {
+  writer.as_json(e)
+}
