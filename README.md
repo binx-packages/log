@@ -352,11 +352,11 @@ fn main() {
 
 ## Waiting or not: the queue
 
-One process writes every line of the program, so two lines never mix, whoever writes them.
+Only one process writes at a time, so two lines never mix, whoever writes them. Mostly it's the one that logs. When many log at once, or there's more to do (a new file, a form of your own), it's a process of the package.
 
 **As it comes, a line is written before your program goes on.** Whatever happens next, the line is there: the program ends, fails, crashes, or is killed.
 
-**With a queue, your program doesn't wait.** It's 2 to 10 times faster on Linux, more on a Mac ([measured](#speed)), and lines are written in groups. `log.run` runs your program and writes what's left at the end, also when it fails or crashes:
+**With a queue, your program doesn't wait.** To a file it's 2.5 to 5 times faster on Linux and 4 to 10 times on a Mac ([measured](#speed)), because lines are written in groups. `log.run` runs your program and writes what's left at the end, also when it fails or crashes:
 
 ```binx
 fn work() -> ! {
@@ -568,60 +568,61 @@ flexi_logger, for Rust's `log`, also has files by day, age and size with gzip.
 
 ## Speed
 
-Nanoseconds a line (1,000 are a millionth of a second), on an Apple M1, best of 5 rounds, taking turns, while the computer had other work. JSON lines, except env_logger's, which has none. "Nowhere" is `/dev/null`: the library alone, without a disk. With 8 workers, it's the time of all the lines divided by how many there were. `python3 bench/run.py` measures it again.
+Nanoseconds a line (1,000 are a millionth of a second), on an Apple M1 with 8 cores, best of 5 rounds of 40,000 lines, taking turns. The computer had other work too, but was at least three quarters idle at the start. JSON lines, except env_logger's, which has none. "Nowhere" is `/dev/null`: the library alone, without a disk. With 8 workers, it's the time of all the lines divided by how many there were. `python3 bench/run.py` measures it again.
 
 **As it comes**: each library writes a line before the program goes on.
 
 Linux (in Docker, on the same computer):
 
-| | nowhere | nowhere, 5 values | a file | a file, 5 values | a file, 5 values, 8 workers | below the level |
-|---|---:|---:|---:|---:|---:|---:|
-| **BinX log** | 1,167 | 1,588 | 2,958 | 3,419 | 1,589 | 66 |
-| Go zap | 537 | 748 | 1,156 | 1,425 | 1,639 | 6 |
-| Go zerolog | 439 | 513 | 1,038 | 1,143 | 1,177 | 4 |
-| Go logrus | 1,133 | 2,420 | 1,822 | 3,068 | 5,605 | 3 |
-| Rust env_logger | 530 | 918 | 1,081 | 1,537 | 1,948 | 0 |
-| Rust tracing | 719 | 1,098 | 1,312 | 1,716 | 2,124 | 0 |
+| | nowhere | nowhere, 5 values | nowhere, 5 values, 8 workers | a file | a file, 5 values | a file, 5 values, 8 workers | below the level |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **BinX log** | 554 | 904 | 1,264 | 1,218 | 1,631 | 1,507 | 66 |
+| Go zap | 514 | 705 | 767 | 1,093 | 1,338 | 1,551 | 6 |
+| Go zerolog | 420 | 488 | 422 | 989 | 1,097 | 1,135 | 4 |
+| Go logrus | 1,076 | 2,274 | 3,688 | 1,697 | 2,975 | 4,904 | 3 |
+| Rust env_logger | 510 | 881 | 659 | 1,049 | 1,470 | 1,606 | 0 |
+| Rust tracing | 689 | 1,046 | 476 | 1,253 | 1,643 | 1,818 | 0 |
 
 macOS:
 
-| | nowhere | nowhere, 5 values | a file | a file, 5 values | a file, 5 values, 8 workers | below the level |
-|---|---:|---:|---:|---:|---:|---:|
-| **BinX log** | 2,242 | 2,799 | 37,020 | 39,877 | 6,302 | 60 |
-| Go zap | 1,489 | 1,739 | 2,967 | 3,356 | 5,249 | 6 |
-| Go zerolog | 1,350 | 1,408 | 2,730 | 2,904 | 5,542 | 4 |
-| Go logrus | 2,126 | 3,839 | 3,718 | 5,307 | 8,255 | 3 |
-| Rust env_logger | 1,329 | 1,786 | 2,769 | 3,226 | 8,328 | 0 |
-| Rust tracing | 1,542 | 2,023 | 3,108 | 3,331 | 9,045 | 0 |
+| | nowhere | nowhere, 5 values | nowhere, 5 values, 8 workers | a file | a file, 5 values | a file, 5 values, 8 workers | below the level |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **BinX log** | 1,285 | 1,671 | 1,386 | 2,646 | 3,115 | 1,768 | 59 |
+| Go zap | 1,214 | 1,418 | 1,760 | 2,435 | 2,766 | 3,440 | 6 |
+| Go zerolog | 1,116 | 1,190 | 1,598 | 2,261 | 2,390 | 3,121 | 4 |
+| Go logrus | 1,742 | 2,855 | 3,315 | 3,084 | 4,322 | 5,337 | 3 |
+| Rust env_logger | 1,135 | 1,514 | 3,070 | 2,229 | 2,670 | 5,504 | 0 |
+| Rust tracing | 1,316 | 1,659 | 3,191 | 2,481 | 2,955 | 6,265 | 0 |
 
 **Tuned**: `.queued(16_000).fixed_level()` here, and the buffered writer of each of the others (env_logger empties it after each line all the same).
 
 Linux:
 
-| | nowhere | nowhere, 5 values | a file | a file, 5 values | a file, 5 values, 8 workers | below the level |
-|---|---:|---:|---:|---:|---:|---:|
-| **BinX log** | 255 | 692 | 263 | 698 | 478 | 27 |
-| Go zap | 334 | 542 | 436 | 771 | 965 | 6 |
-| Go zerolog | 243 | 314 | 256 | 329 | 341 | 4 |
-| Rust env_logger | 528 | 932 | 1,084 | 1,513 | 1,697 | 0 |
-| Rust tracing | 668 | 1,086 | 825 | 1,096 | 1,085 | 1 |
+| | nowhere | nowhere, 5 values | nowhere, 5 values, 8 workers | a file | a file, 5 values | a file, 5 values, 8 workers | below the level |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **BinX log** | 255 | 632 | 435 | 256 | 608 | 497 | 27 |
+| Go zap | 328 | 537 | 610 | 446 | 695 | 1,024 | 6 |
+| Go zerolog | 239 | 312 | 249 | 244 | 316 | 336 | 4 |
+| Rust env_logger | 524 | 894 | 751 | 1,062 | 1,488 | 1,622 | 0 |
+| Rust tracing | 652 | 1,038 | 437 | 766 | 1,051 | 1,015 | 1 |
 
 macOS:
 
-| | nowhere | nowhere, 5 values | a file | a file, 5 values | a file, 5 values, 8 workers | below the level |
-|---|---:|---:|---:|---:|---:|---:|
-| **BinX log** | 246 | 880 | 405 | 736 | 729 | 32 |
-| Go zap | 385 | 615 | 680 | 960 | 606 | 6 |
-| Go zerolog | 274 | 353 | 285 | 387 | 233 | 4 |
-| Rust env_logger | 1,287 | 1,778 | 2,637 | 3,073 | 6,507 | 1 |
-| Rust tracing | 941 | 1,149 | 2,281 | 2,476 | 2,363 | 1 |
+| | nowhere | nowhere, 5 values | nowhere, 5 values, 8 workers | a file | a file, 5 values | a file, 5 values, 8 workers | below the level |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **BinX log** | 237 | 638 | 374 | 259 | 618 | 400 | 28 |
+| Go zap | 344 | 547 | 360 | 651 | 850 | 623 | 6 |
+| Go zerolog | 259 | 332 | 245 | 268 | 347 | 260 | 4 |
+| Rust env_logger | 1,134 | 1,521 | 3,142 | 2,248 | 2,678 | 5,901 | 0 |
+| Rust tracing | 813 | 956 | 851 | 1,897 | 1,955 | 2,146 | 0 |
 
 What to read in it:
 
-- **As it comes, this package is slower than the others**, all but logrus: 2 to 3 times on Linux. A line goes to the one process that writes, and the program waits for its answer. That process also starts the new files, packs the old ones and runs your own forms. When 8 processes log at once, their lines share the trip, and it's near the others.
-- **To a file on a Mac it's more than 10 times slower**, because the file is opened and closed for each group of lines, and macOS takes 0.03 ms for that. Use `.queued` there, if you log a lot.
-- **Tuned, a line without values ties with zerolog on Linux**, and is faster than zap, env_logger and tracing. On a Mac, to a file, zerolog takes a third less. With 5 values, zerolog takes about half the time, and zap is near.
-- **A line below the level** costs 60 ns, or 30 with `.fixed_level()`; the others take 0 to 6. A million of them take 0.06 seconds. In a loop that hot, ask `log.enabled` once before it.
+- **As it comes, a line without values takes 6 to 11% longer than zap's**, and one with 5 values 13 to 28% longer. zerolog is faster than both. Most of the time is the system's own write, which is the same for all.
+- **With 8 workers on a Mac this package is the fastest**, because lines that come together are written together. On Linux a write is cheap, and that gains less: to a file it ties with zap, and to `/dev/null` it takes 1.6 times as long.
+- **Tuned, a line without values ties with zerolog** (within 7%) and is faster than the others. With 5 values it's faster than zap to a file and slower to `/dev/null`, and zerolog takes about half the time.
+- **Each value costs about 70 ns**: it becomes a text of its own first. In zap and zerolog it goes directly into the line.
+- **A line below the level** costs about 60 ns, or 30 with `.fixed_level()`; the others take 0 to 6. A million of them take 0.06 seconds. In a loop that hot, ask `log.enabled` once before it.
 
 Versions: zap 1.28.0, zerolog 1.35.1 and logrus 1.10.2 with Go 1.25.4; env_logger 0.11.13 and tracing-subscriber 0.3.24 with Rust 1.100.
 
@@ -639,8 +640,7 @@ What others have, and this package doesn't:
 Other limits:
 
 - **Two programs in one file.** Each line stays whole, but let only one of them start new files.
-- **A file on a Mac is slow without a queue**: 0.03 to 0.04 ms a line, nearly all of it opening and closing the file. On Linux it's 0.003 ms.
-- **A number with decimals** takes longer to write than other values, about 0.6 µs.
+- **A number with decimals** takes longer to write than other values, about 1 µs.
 - **`.queued(n)` holds about `n` lines**, not exactly: counting each one would cost as much as sending it. With `.or_drop()` it's exact.
 - **A program that is killed** while a line is on its way to the disk can leave half a line. When a write failed before, the next line starts on a line of its own.
 - **Times can go back a little** from one line to the next: each line has the time when it was given, and processes give theirs at the same moment.
