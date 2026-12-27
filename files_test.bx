@@ -145,13 +145,15 @@ fn test_a_full_file_that_cannot_be_put_aside() -> ! {
 fn test_a_file_that_cannot_be_written() -> ! {
   let dir = fs.temp_dir()
   fs.write("{dir}/file", "not a folder")
-  var s = state(log.to_file("{dir}/file/app.log"), none)
+  var s = state(log.to_file("{dir}/file/app.log").keep(3), none)
   s.write(["a\n", "b\n"], [NS, NS])
   assert_eq(s.lost, 2)
+  assert(s.untidy, "old files wait until there's a folder")
   assert(s.why.starts_with("could not"), s.why)
   fs.remove("{dir}/file")
   s.write(["c\n"], [NS])
   assert_eq(s.lost, 0)
+  assert(not s.untidy, "now they are looked at")
   assert_eq(fs.read("{dir}/file/app.log"), "c\n")
 }
 

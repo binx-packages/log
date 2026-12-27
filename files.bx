@@ -24,6 +24,8 @@ type State {
   path: String = ""
   until: Int = 0
   size: Int = 0
+  // There are old files to look at, and the process that does.
+  untidy: Bool = false
   tidying: Process? = none
   // Lines that couldn't be written by the last `write`, and why.
   lost: Int = 0
@@ -58,6 +60,11 @@ type State {
       bytes += lines[i].len()
     }
     self.append(waiting)
+    // After the lines: before the first one, there may be no folder yet.
+    if self.untidy and self.lost == 0 {
+      self.untidy = false
+      self.tidy()
+    }
   }
 
   private var fn append(self, lines: List[String]) {
@@ -86,7 +93,7 @@ type State {
       self.until = end_of(every, from).ns
     }
     self.size = fs.size(self.path) ?? 0
-    self.tidy()
+    self.untidy = true
   }
 
   // The file is full: it gets the time in its name, and a new one starts.
@@ -103,7 +110,7 @@ type State {
       levels.say("{e.message}, so it goes on growing")
     }
     self.size = fs.size(self.path) ?? 0
-    self.tidy()
+    self.untidy = true
   }
 
   private var fn tidy(self) {
