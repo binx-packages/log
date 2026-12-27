@@ -546,3 +546,16 @@ fn test_run() {
     ]
   )
 }
+
+// Two processes that log first at the same moment both start an anchor: the
+// second finds the name taken, and ends at once.
+fn test_a_second_anchor_ends() {
+  log.info("the first one is there")
+  let second = spawn writer.anchor()
+  let how = second.wait_within(5000) ?? process.Stopped("still there")
+  assert_eq(how, process.Finished)
+  match process.named("log.anchor") {
+    some(first) -> assert(not first.ended())
+    none -> panic("the first anchor is gone")
+  }
+}
