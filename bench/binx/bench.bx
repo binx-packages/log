@@ -26,6 +26,21 @@ fn five(n: Int) {
   }
 }
 
+type Placed {
+  order: Int
+  city: String
+  items: Int
+  paid: Bool
+  customer: String
+}
+
+// The same five values, in a type of the program's own.
+fn five_in_a_type(n: Int) {
+  for i in 0..n {
+    log.with_all(Placed(i, "Laval", 3, true, "cust_81")).info("order placed")
+  }
+}
+
 fn below(n: Int) {
   for _i in 0..n {
     log.debug("order placed")
@@ -36,6 +51,7 @@ fn work(what: String, n: Int, done: Channel[Bool]) {
   match what {
     "plain" -> plain(n)
     "five" -> five(n)
+    "type" -> five_in_a_type(n)
     _ -> below(n)
   }
   done.send(true)
@@ -50,7 +66,7 @@ fn main() {
     s = s.json()
   }
   if args[5] == "queue" {
-    s = s.queued(16_000)
+    s = s.queued(16_000).fixed_level()
   }
   log.setup(s)
   log.info("order placed")
