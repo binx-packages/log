@@ -6,4 +6,5 @@
 set -eu
 cd "$(dirname "$0")"
 
-binx test --coverage --min 100 "$@"
+# (The programs are built one by one, which can take long on a busy machine.)
+binx test --coverage --min 100 --timeout 120 "$@"

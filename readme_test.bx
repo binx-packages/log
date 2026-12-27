@@ -1,0 +1,96 @@
+/*
+  readme_test.bx: every program in the README is built and run, and must print
+  what the README shows under it.
+*/
+
+import command
+import fs
+
+// A program of the README, and what it says that it prints.
+type Example {
+  code: String
+  prints: String
+}
+
+fn examples() -> List[Example]! {
+  var out: List[Example] = []
+  let parts = fs.read("README.md").split("```binx\n")
+  for i in 1..parts.len() {
+    let pieces = parts[i].split("\n```\n")
+    let shown = pieces[1].starts_with("\n```text\n") ? pieces[1].slice(9, pieces[1].len()) : ""
+    out.push(Example(pieces[0], shown))
+  }
+  out
+}
+
+// The time of a line, which is another one at each run, becomes <time>.
+fn without_time(line: String) -> String {
+  if line.starts_with("20") and line.len() > 23 and line.byte(10) == 32 {
+    return "<time>" + line.slice(23, line.len())
+  }
+  if line.len() > 8 and line.byte(2) == 58 and line.byte(5) == 58 {
+    return "<time>" + line.slice(8, line.len())
+  }
+  for start in ["\{\"timestamp\":\"", "timestamp="] {
+    if line.starts_with(start) {
+      return start + "<time>" + line.slice(start.len() + 24, line.len())
+    }
+  }
+  line
+}
+
+fn lines_of(text: String) -> List[String] {
+  var out: List[String] = []
+  for line in text.trim().split("\n") {
+    out.push(without_time(line))
+  }
+  out
+}
+
+// One line for each thing that isn't as the README says.
+fn wrong_with(e: Example, folder: String) -> String! {
+  let code = e.code.contains("import log") ? e.code : "import log\n" + e.code
+  fs.write("{folder}/main.bx", code)
+  let here = command.new("pwd").run()?.output().trim()
+  fs.write(
+    "{folder}/binx.json",
+    "\{\"name\":\"example\",\"dependencies\":\{\"log\":\"{here}\"\},\"permissions\":\{\"log\":[\"environment\",\"files\"]\}\}"
+  )
+  var program = command.new("binx").args(["run", "main.bx"]).dir(folder)
+  for name in ["LOG", "SHOP_LOG", "FORCE_COLOR", "CLICOLOR_FORCE"] {
+    program = program.env(name, "")
+  }
+  let ran = program.run()
+  // What `print` writes comes after the log's lines in the README.
+  let got = lines_of(ran.errors() + ran.output())
+  if ran.failed() or got != lines_of(e.prints) {
+    return "{e.code}\n--- printed:\n{got.join("\n")}\n--- the README says:\n{lines_of(e.prints).join("\n")}\n"
+  }
+  ""
+}
+
+fn test_every_program_of_the_readme() -> ! {
+  let all = examples()
+  assert(all.len() >= 15, "{all.len()} programs")
+  let answers: Channel[String] = channel()
+  let tokens: Channel[Bool] = channel(4)
+  for i in 0..all.len() {
+    tokens.send(true)
+    let folder = "{fs.temp_dir()}/{i}"
+    fs.make_dir(folder)
+    spawn check(all[i], folder, answers, tokens)
+  }
+  var wrong = ""
+  for _i in 0..all.len() {
+    wrong += answers.receive() ?? ""
+  }
+  assert(wrong == "", wrong)
+}
+
+fn check(e: Example, folder: String, answers: Channel[String], tokens: Channel[Bool]) {
+  let wrong = wrong_with(e, folder) catch err {
+    "could not run it: {err.message}\n"
+  }
+  let _ = tokens.receive()
+  answers.send(wrong)
+}
