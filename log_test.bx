@@ -122,6 +122,25 @@ fn test_secrets_never_reach_the_log() {
   assert_eq(lines, ["info: signed in password=[hidden] api_key=[hidden] city=Laval", "info: shared token=[hidden]"])
 }
 
+type Customer {
+  name: String
+
+  #[Sensitive]
+  birthday: String
+}
+
+fn test_a_sensitive_field_is_hidden() {
+  let ana = Customer("Ana", "1990-01-01")
+  let lines = lines_of(
+    fn() {
+      log.share("shared", ana)
+      log.with("one", ana).with("many", [ana]).with_all(ana).info("found")
+    }
+  )
+  assert_eq(lines[0].split("[hidden]").len(), 5)
+  assert(not lines[0].contains("1990"), lines[0])
+}
+
 fn test_a_part() {
   let lines = lines_of(
     fn() {

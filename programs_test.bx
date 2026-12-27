@@ -5,6 +5,7 @@
 
 import command
 import fs
+import http
 import json
 import time
 
@@ -135,4 +136,29 @@ fn test_a_full_queue_that_drops() -> ! {
   }
   assert_eq(lines, written)
   assert_eq(told, dropped)
+}
+
+// ================================================================ examples/shop.bx
+
+fn test_the_shop() -> ! {
+  let dir = fs.temp_dir()
+  command.new("binx").args(["build", "examples/shop.bx", "-o", "{dir}/shop"]).run()?.check()
+  let shop = command.new("{dir}/shop").dir(dir).env("LOG", "debug").start()
+  var city = ""
+  for _i in 0..300 {
+    time.sleep(20)
+    let answer = http.get("http://127.0.0.1:20880/orders/2") catch _ {
+      continue
+    }
+    city = answer.body
+    break
+  }
+  assert_eq(city, "order 2 goes to Laval\n")
+  time.sleep(200)
+  shop.stop()
+  let screen = shop.wait()?.errors()
+  assert(screen.contains("DEBUG    db: select  service=shop order=2 request="), screen)
+  assert(screen.contains("GET /orders/2  service=shop method=GET path=/orders/2 status=200"), screen)
+  let name = fs.list("{dir}/storage")[0]
+  assert(fs.read("{dir}/storage/{name}").contains("\"message\":\"receipt sent\",\"part\":\"mail\""), name)
 }

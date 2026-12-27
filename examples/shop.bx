@@ -1,0 +1,61 @@
+/*
+  shop.bx: a small web shop that logs as a real one would. In its folder:
+
+    binx run examples/shop.bx
+    curl localhost:20880/orders/2
+
+  People read the screen; storage/shop.log has JSON, a new file each day, two
+  weeks of them. Every line a request leads to has its number, "request", also
+  the ones of the processes it starts.
+
+    LOG=debug binx run examples/shop.bx      shows the lines of "db" too
+*/
+
+import http
+import log
+import time
+
+// A line for each request, whatever route it goes to.
+fn logged(req: http.Request, next: fn(http.Request) -> http.Response!) -> http.Response! {
+  let r = log.request(req.method, req.path, req.header("X-Request-Id") ?? "")
+  let answer = next(req) catch e {
+    r.failed(e)
+    return e
+  }
+  r.done(answer.code)
+  answer.with_header("X-Request-Id", r.id)
+}
+
+fn order_in_database(id: String) -> String! {
+  log.part("db").with("order", id).debug("select")
+  match id {
+    "1" -> "Montreal"
+    "2" -> "Laval"
+    _ -> NotFound("no order {id}")
+  }
+}
+
+fn send_receipt(id: String) {
+  time.sleep(20)
+  log.part("mail").with("order", id).info("receipt sent")
+}
+
+fn show(req: http.Request) -> http.Response! {
+  let id = req.param("id").required()
+  let city = order_in_database(id)
+  spawn send_receipt(id)
+  http.text("order {id} goes to {city}\n")
+}
+
+fn routes() -> http.Routes {
+  http.routes().get('/orders/{id}', show).around(logged)
+}
+
+fn main() -> ! {
+  let screen = log.to_screen()
+  let file = log.to_file("storage/shop.log").json().daily(14).compress()
+  log.setup(screen.and(file).with("service", "shop"))
+
+  log.with("port", 20880).info("the shop is open")
+  routes().serve(20880)
+}
