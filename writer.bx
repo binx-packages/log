@@ -1,12 +1,14 @@
 /*
-  writer.bx: the process that writes every line, and how the others reach it.
+  writer.bx: the process that writes, how the others reach it, and the straight
+  lane, by which a process writes a usual line itself when nobody else writes.
 
   Each process keeps a short text, its ticket: which levels are wanted, whether
   to wait, and where the writer listens. A process gets it from the one that
   started it, so a line that isn't wanted costs a look at one letter of it.
 
-    ticket: 2 1 5 w 000000012345 005000 0 |db=1,http=7
-            | | | | |            |      |  the levels of parts
+    ticket: 2 1 5 w 000000012345 005000 0 j |db=1,http=7
+            | | | | |            |      | |  the levels of parts
+            | | | | |            |      | the form of the straight lane, 0: none
             | | | | |            |      1: the level never changes
             | | | | |            how long a line may wait, in ms
             | | | | the name of the writer's channels
@@ -22,6 +24,7 @@
 
 import env
 import files
+import fs
 import io
 import levels
 import log
@@ -36,13 +39,14 @@ let SHARED = "log.shared"
 let FAKING = "log.faking"
 
 // The ticket of the log's own processes: no line is wanted.
-let NOWHERE = "777w0000000000000000010"
+let NOWHERE = "777w00000000000000000100"
 
 let ID_AT = 4
 let ID_END = 16
 let PATIENCE_END = 22
 let FIXED_AT = 22
-let END = 23
+let LANE_AT = 23
+let END = 24
 
 // A line on its way to the writer.
 type Said {
@@ -75,11 +79,9 @@ enum Sent {
 
 // ================================================================ a line, from any process
 
-/*
-  Takes the pieces of a log.Line, and not the line: most calls have none, and a
-  line that isn't wanted must cost next to nothing.
-*/
-fn put(from: String, body: String, odd: Bool, often: Int, counted_as: String, level: Int, message: String) {
+// `line` is what `with` and the others made; none for log.info alone, and
+// nothing is done with it before the level is known to be wanted.
+fn put(from: String, line: log.Line?, level: Int, message: String) {
   var t = process.get(TICKET) ?? ""
   if t != "" and t.byte(FIXED_AT) == 49 and not is_open(t, from, level) {
     return
@@ -88,17 +90,31 @@ fn put(from: String, body: String, odd: Bool, often: Int, counted_as: String, le
   if not is_open(t, from, level) {
     return
   }
-  var all = body
-  var strange = odd
-  match process.get(SHARED) {
-    some(kept) -> {
-      all = body + kept.slice(1, kept.len())
-      strange = odd or kept.byte(0) == 49
+  var all = ""
+  var strange = false
+  var often = 0
+  var counted_as = ""
+  match line {
+    some(l) -> {
+      all = l.body()
+      strange = l.odd
+      often = l.often
+      counted_as = l.counted_as
     }
     none -> {}
   }
-  let inbox: Channel[Sent] = channel_named(id_of(t))
+  match process.get(SHARED) {
+    some(kept) -> {
+      all += kept.slice(1, kept.len())
+      strange = strange or kept.byte(0) == 49
+    }
+    none -> {}
+  }
   let ns = time.now().ns
+  if t.byte(LANE_AT) != 48 and often == 0 and went_straight(t, ns, from, all, strange, level, message) {
+    return
+  }
+  let inbox: Channel[Sent] = channel_named(id_of(t))
   if level + 48 >= t.byte(2) {
     let written: Channel[Bool] = channel(1)
     inbox.send(One(Said(ns, level, from, message, all, strange, often, counted_as, false, written)))
@@ -118,6 +134,116 @@ fn put(from: String, body: String, odd: Bool, often: Int, counted_as: String, le
   less.
 */
 let ONE_IN_16 = 0x3C0
+
+// ================================================================ the straight lane
+
+/*
+  A line that is waited for costs a trip to the writer and back, more than
+  making the line. So a process that finds the destination free writes its line
+  itself. The lane is what it needs for that, and there is one: who has it out
+  of its channel writes alone. The writer takes it too, before it writes.
+
+  Only the usual case goes straight: one destination, no queue, the usual names,
+  and a line of the same second as the last one. The writer does the rest: a new
+  second, a new file, a file that was moved, a disk that is full. It offers the
+  lane again after it.
+*/
+type Lane {
+  // Which of the writer's lanes this is. One that comes back too late is old.
+  turn: Int
+  // The line up to the seconds, and what follows the milliseconds.
+  start: String = ""
+  after: String = ""
+  // The values on every line of the program (only in JSON).
+  fixed: String = ""
+  // For lines of these moments only (ns).
+  from: Int = 0
+  until: Int = 0
+  // How many bytes may still go to this file.
+  room: Int = 0
+  to_output: Bool = false
+  file: fs.File? = none
+  // How many lines went by here, and whether the last one failed.
+  lines: Int = 0
+  failed: Bool = false
+
+  // Writes the line, unless it's one for the writer. Gives the lane after it:
+  // one more line went by, or it's as it was. (No loops: see went_straight.)
+  fn written(self, ns: Int, p: shape.Pieces) -> Lane {
+    if ns < self.from or ns >= self.until {
+      return self
+    }
+    let ms = ns / 1_000_000 % 1000
+    let zeros = ms < 10 ? "00" : ms < 100 ? "0" : ""
+    let line = "{self.start}{zeros}{ms}{self.after}{p.level}{p.said}{self.fixed}{p.values}{p.end}"
+    if line.len() > self.room {
+      return self
+    }
+    var lane = self
+    match self.file {
+      some(f) -> if not is_written(f, line) {
+        lane.failed = true
+        lane.until = 0
+        return lane
+      }
+      none -> if self.to_output {
+        io.write(line)
+      } else {
+        io.write_error(line)
+      }
+    }
+    lane.room -= line.len()
+    lane.lines++
+    lane
+  }
+}
+
+// The longest line that goes straight, in bytes.
+let SHORT = 4_000
+
+private fn went_straight(
+  t: String,
+  ns: Int,
+  part: String,
+  body: String,
+  odd: Bool,
+  level: Int,
+  message: String
+) -> Bool {
+  if message.len() + body.len() > SHORT {
+    return false
+  }
+  let form = t.byte(LANE_AT)
+  // Making the pieces can take loops, except of a usual JSON line.
+  let simple = form == shape.JSON and not odd
+  let made = simple ? shape.Pieces("", "") : shape.pieces(form, level, part, message, body, odd)
+  let lanes: Channel[Lane] = channel_named(t.slice(ID_AT + 1, ID_END))
+  match lanes.receive_within(0) {
+    Message(free) -> {
+      // No loop from here until it's given back: a process can only be stopped
+      // at a loop or when it waits, and the lane would be gone with it.
+      let line = simple ? shape.pieces(form, level, part, message, body, false) : made
+      let lane = free.written(ns, line)
+      let went = lane.lines > free.lines
+      lanes.send(lane)
+      went
+    }
+    _ -> false
+  }
+}
+
+private fn is_written(f: fs.File, line: String) -> Bool {
+  let done: ! = write_now(f, line)
+  match done {
+    ok -> true
+    err(_) -> false
+  }
+}
+
+private fn write_now(f: fs.File, line: String) -> ! {
+  f.write_text(line)
+  f.flush()
+}
 
 fn is_wanted(part: String, level: Int) -> Bool {
   is_open(ticket(), part, level)
@@ -169,9 +295,10 @@ private fn has_room(t: String) -> Bool {
   }
 }
 
-// The names of the other two channels are pieces of the ticket too: a slice is
-// cheaper than putting a name together. (`start` and the writer have the
-// settings instead, and put it together.)
+// The names of the other channels are pieces of the ticket too (the lane's is
+// the writer's, without its first digit): a slice is cheaper than putting a name
+// together. (`start` and the writer have the settings instead, and put it
+// together.)
 private fn tokens_of(t: String) -> String {
   t.slice(ID_AT - 1, ID_END)
 }
@@ -360,7 +487,37 @@ private fn ticket_of(s: log.Setup, id: String, filters: List[levels.Filter]) -> 
   let waits = s.queue > 0 ? s.waits : levels.DEBUG
   let ms = s.numbers.patience < 1 ? 1 : s.numbers.patience > 999_999 ? 999_999 : s.numbers.patience
   let end = rules.len() == 0 ? "" : "|" + rules.join(",")
-  "{all.base}{any}{waits}{s.drops ? "d" : "w"}{id}{"{ms}".pad_left(6, "0")}{s.never_changes ? 1 : 0}{end}"
+  "{all.base}{any}{waits}{s.drops ? "d" : "w"}{id}{"{ms}".pad_left(6, "0")}{s.never_changes ? 1 : 0}{lane_form(s, filters)}{end}"
+}
+
+// Which form the straight lane has with these settings: j, p, c (people, in
+// colors), l (logfmt), or 0 when every line needs the writer.
+private fn lane_form(s: log.Setup, filters: List[levels.Filter]) -> String {
+  let plain = s.queue == 0 and s.first == 0 and not s.own_secrets and not s.fixed_odd and s.numbers.longest >= SHORT
+  if not plain or s.targets.len() != 1 or filters[0].text != "" {
+    return "0"
+  }
+  match s.change {
+    some(_) -> return "0"
+    none -> {}
+  }
+  let t = s.targets[0]
+  let usual = t.below == levels.OFF and t.names.len() == 0 and t.level_names.len() == 0 and t.palette.len() == 0
+  let file = t.files.sync or t.files.look_ms < 1
+  if not usual or file or not shape.clock(shape.time_of(t), none).with_ms {
+    return "0"
+  }
+  match t.to {
+    Own(_) -> return "0"
+    Memory -> return "0"
+    _ -> {}
+  }
+  match t.form {
+    JsonLines -> "j"
+    People -> s.fixed != "" ? "0" : wants_color(t) ? "c" : "p"
+    Logfmt -> s.fixed != "" ? "0" : "l"
+    Yours(_) -> "0"
+  }
 }
 
 /*
@@ -372,12 +529,14 @@ private fn keep_writing(s: log.Setup, id: String) {
   // it for ever: it's dropped.
   process.put(TICKET, NOWHERE)
   process.remove(SHARED)
-  var again = true
-  while again {
-    let w = spawn write_all(s, id)
+  var ended = false
+  var again = false
+  while not ended {
+    let w = spawn write_all(s, id, again)
     match w.wait() {
-      Finished -> again = false
+      Finished -> ended = true
       _ -> {
+        again = true
         levels.say("the writer was stopped, and starts again")
         // Its last group may have held places in the queue.
         let tokens: Channel[Bool] = channel_named((s.drops ? "d" : "w") + id)
@@ -399,8 +558,9 @@ type Open {
   look: shape.Look
   clock: shape.Clock
   file: files.State
-  // Lines lost since it last worked.
+  // Lines lost since it last worked, and whether half of one may be in the file.
   lost: Int = 0
+  torn: Bool = false
   // A destination of the program's own: what waits for it, while it's busy.
   waiting: List[List[log.Entry]] = []
   waiting_lines: Int = 0
@@ -435,6 +595,75 @@ type Writer {
   // Dropped lines the log hasn't told about yet.
   untold: Int = 0
   retired: Bool = false
+  // The form of the straight lane, 48 for none, and whether it's out for others.
+  lane_form: Int = 48
+  offered: Bool = false
+  turn: Int = 0
+
+  // ------------------------------------------------------------ the straight lane
+
+  // Takes the lane, so that nobody else writes; before anything is written, and
+  // before anybody is told a number.
+  var fn hold(self) {
+    if not self.offered {
+      return
+    }
+    let lanes: Channel[Lane] = channel_named(self.id.slice(1, self.id.len()))
+    self.offered = false
+    self.turn++
+    // Who has it may be stopped before it's back (a memory limit), or wait for a
+    // slow disk: the log goes on without it.
+    var lane = lanes.receive_within(self.setup.numbers.patience).value()
+    while (lane ?? Lane(self.turn)).turn < self.turn - 1 {
+      lane = lanes.receive_within(self.setup.numbers.patience).value()
+    }
+    match lane {
+      some(lane) -> {
+        self.stats.lines += lane.lines
+        if lane.failed {
+          // The writer opens the file again, and sees what's wrong with it.
+          var place = self.places[0]
+          place.file.let_go()
+          place.torn = true
+          self.places[0] = place
+        }
+      }
+      none -> {}
+    }
+  }
+
+  // Lets others write by themselves, until something changes.
+  var fn offer(self) {
+    if self.lane_form == 48 or self.offered or self.retired {
+      return
+    }
+    let lanes: Channel[Lane] = channel_named(self.id.slice(1, self.id.len()))
+    lanes.send(self.lane())
+    self.offered = true
+  }
+
+  // Closed (for no moment) until the first line is written, and after one that
+  // couldn't be.
+  private fn lane(self) -> Lane {
+    let place = self.places[0]
+    if place.clock.second < 0 or place.lost > 0 {
+      return Lane(self.turn)
+    }
+    var lane = Lane(turn: self.turn, from: place.clock.second * 1_000_000_000, fixed: self.setup.fixed)
+    lane.until = lane.from + 1_000_000_000
+    lane.room = 9_223_372_036_854_775_807
+    let around = shape.around_time(self.lane_form, place.clock)
+    lane.start = around.start
+    lane.after = around.after
+    match place.target.to {
+      File -> place.file.limits(lane)
+      Output -> {
+        lane.to_output = true
+        lane
+      }
+      _ -> lane
+    }
+  }
 
   // ------------------------------------------------------------ what comes in
 
@@ -464,7 +693,7 @@ type Writer {
     }
   }
 
-  private fn filters(self) -> List[levels.Filter] {
+  fn filters(self) -> List[levels.Filter] {
     var out: List[levels.Filter] = []
     for p in self.places {
       out.push(p.filter)
@@ -485,8 +714,10 @@ type Writer {
     self.see_who_takes_all()
   }
 
-  // Which destinations want every line that comes: those needn't ask.
+  // Which destinations want every line that comes: those needn't ask. And the
+  // lane, which goes by the levels too.
   var fn see_who_takes_all(self) {
+    self.lane_form = lane_form(self.setup, self.filters()).byte(0)
     let all = levels.together(self.filters())
     for i in 0..self.places.len() {
       let f = self.places[i].filter
@@ -693,9 +924,10 @@ type Writer {
       times.push(l.ns)
     }
     // After a disk that was full, the last line may be half a line.
-    if place.lost > 0 and files.is_torn(place.file.path) {
+    if (place.lost > 0 or place.torn) and files.is_torn(place.file.path) {
       texts[0] = "\n" + texts[0]
     }
+    place.torn = false
     place.file.write(texts, times)
     let lost = place.file.lost
     let why = place.file.why
@@ -763,15 +995,15 @@ private fn shown(place: Open, lines: List[Said], zone: time.Zone?, patience: Int
   match place.target.form {
     People -> for l in lines {
       clock.set(l.ns)
-      texts.push(shape.people_line(place.look, clock, l.level, l.part, l.message, l.body))
+      texts.push(shape.people_line(place.look, clock.now, l.level, l.part, l.message, l.body))
     }
     JsonLines -> for l in lines {
       clock.set(l.ns)
-      texts.push(shape.json_line(place.look, clock, l.level, l.part, l.message, l.body, l.odd))
+      texts.push(shape.json_line(place.look, clock.now, l.level, l.part, l.message, l.body, l.odd))
     }
     Logfmt -> for l in lines {
       clock.set(l.ns)
-      texts.push(shape.logfmt_line(place.look, clock, l.level, l.part, l.message, l.body))
+      texts.push(shape.logfmt_line(place.look, clock.now, l.level, l.part, l.message, l.body))
     }
     Yours(make) -> {
       var entries: List[log.Entry] = []
@@ -784,7 +1016,7 @@ private fn shown(place: Open, lines: List[Said], zone: time.Zone?, patience: Int
           levels.say("a form of the program's own failed: these lines are written as JSON")
           for l in lines {
             clock.set(l.ns)
-            texts.push(shape.json_line(place.look, clock, l.level, l.part, l.message, l.body, l.odd))
+            texts.push(shape.json_line(place.look, clock.now, l.level, l.part, l.message, l.body, l.odd))
           }
         }
       }
@@ -810,7 +1042,7 @@ private fn prepared(line: Said, s: log.Setup, skipped: Int) -> Said {
   let short = line.message.len() <= longest and line.body.len() <= longest
   // `Line.with` only knows the package's own list of secrets.
   let own_secrets = s.own_secrets and line.body != ""
-  if short and not line.odd and not own_secrets and skipped == 0 and s.fixed.body == "" {
+  if short and not line.odd and not own_secrets and skipped == 0 and s.fixed == "" {
     return line
   }
   var l = line
@@ -822,9 +1054,9 @@ private fn prepared(line: Said, s: log.Setup, skipped: Int) -> Said {
   if l.odd or own_secrets {
     l.body = shape.hidden(l.body, s.secrets)
   }
-  if s.fixed.body != "" {
-    l.body = s.fixed.body + l.body
-    l.odd = l.odd or s.fixed.odd
+  if s.fixed != "" {
+    l.body = s.fixed + l.body
+    l.odd = l.odd or s.fixed_odd
   }
   l
 }
@@ -918,14 +1150,25 @@ private fn hand(place: log.Place, lines: List[log.Entry], failed: Channel[String
 
 // ================================================================ the writer's process
 
-private fn write_all(s: log.Setup, id: String) {
+// So many groups of one line in a row, after a bigger one, open the lane again.
+let CROWDED = 20
+
+private fn write_all(s: log.Setup, id: String, again: Bool) {
   let _ = process.register(process.current(), id)
   let inbox: Channel[Sent] = channel_named(id)
   var w = opened(s, id, inbox)
+  // The lane of the writer before this one, if there was one.
+  let lanes: Channel[Lane] = channel_named(id.slice(1, id.len()))
+  let _ = lanes.receive_within(again ? 100 : 0)
+  w.offer()
+  var crowded = 0
   while true {
     let first = w.retired and not w.is_busy() ? inbox.receive_within(s.numbers.quiet).value() : inbox.receive()
     match first {
-      some(sent) -> w.take(sent)
+      some(sent) -> {
+        w.hold()
+        w.take(sent)
+      }
       none -> return
     }
     // What came meanwhile goes out together.
@@ -936,7 +1179,13 @@ private fn write_all(s: log.Setup, id: String) {
         _ -> more = false
       }
     }
+    // When many processes log at once, writing their lines together is cheaper
+    // than each writing its own: the lane opens once they come one by one.
+    crowded = w.batch.len() > 1 ? CROWDED : crowded - 1
     w.finish()
+    if crowded < 1 {
+      w.offer()
+    }
   }
 }
 
@@ -949,7 +1198,7 @@ private fn opened(s: log.Setup, id: String, inbox: Channel[Sent]) -> Writer {
     }
   }
   var setup = s
-  setup.fixed.body = shape.hidden(s.fixed.body, s.secrets)
+  setup.fixed = shape.hidden(s.fixed, s.secrets)
   var w = Writer(setup, id, zone, inbox, log.Stats())
   let filters = filters_of(s)
   for i in 0..s.targets.len() {

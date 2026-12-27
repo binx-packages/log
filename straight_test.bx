@@ -1,0 +1,240 @@
+/*
+  straight_test.bx: lines that a process writes by itself, without the writer
+  (the straight lane, writer.bx). They must be the lines the writer would have
+  written, and none may be lost when something goes wrong on the way.
+*/
+
+import fs
+import log
+import process
+import time
+import writer
+
+fn path() -> String! {
+  "{fs.temp_dir()}/app.log"
+}
+
+fn written() -> List[String]! {
+  let text = fs.read(path())
+  text == "" ? [] : text.trim().split("\n")
+}
+
+// The lane of this moment, out of its channel: the test has to put it back.
+fn lanes() -> Channel[writer.Lane] {
+  let all: Channel[writer.Lane] = channel_named(writer.ticket().slice(writer.ID_AT + 1, writer.ID_END))
+  all
+}
+
+// Logs until a line went straight (a second that ends meanwhile closes the lane).
+fn opens() -> Bool {
+  for _i in 0..50 {
+    log.info("a line")
+    match lanes().receive_within(5) {
+      Message(lane) -> {
+        lanes().send(lane)
+        if lane.lines > 0 {
+          return true
+        }
+      }
+      _ -> {}
+    }
+  }
+  false
+}
+
+// ================================================================ the same lines
+
+fn say_all() {
+  let db = log.part("db.pool")
+  log.info("order placed")
+  log.critical("")
+  log.with("order", 1437).with("city", "Montréal").with("total", 42.5).info("order placed")
+  log.with("a", 1).with("b", 2).with("c", 3).with("d", 4).with("e", 5).with("f", 6).with("g", 7).warn("many")
+  log.with("password", "maple").with("user", {"token": "abc", "city": "Laval"}).err("hidden")
+  log.with("level", "3").with("message", "mine").with("na\"me", "x\ny").notice("names of the line")
+  log.with_all({"stop": "Berri-UQAM", "secret": "x"}).with("line", "green").debug("from a map")
+  db.with("ms", 1300).warn("slow \"query\"\nof two lines")
+  log.share("request", "a1b2")
+  db.info("with a shared value")
+  log.forget_all()
+}
+
+// The same lines from a setup, without their time.
+fn lines_of(s: log.Setup, straight: Bool) -> List[String]! {
+  fs.write(path(), "")
+  log.setup(s)
+  if straight {
+    assert(opens(), "the lane opens")
+  } else {
+    log.info("a line")
+  }
+  let _ = log.flush()
+  let before = written().len()
+  say_all()
+  let _ = log.flush()
+  let all = written()
+  var out: List[String] = []
+  for i in before..all.len() {
+    out.push(all[i])
+  }
+  out
+}
+
+// A line without its time: 23 letters from the year on.
+fn without_time(line: String) -> String {
+  for i in 0..line.len() {
+    if line.slice(i, i + 2) == "20" {
+      return line.slice(0, i) + line.slice(i + 23, line.len())
+    }
+  }
+  line
+}
+
+fn check_same(name: String, s: log.Setup) -> ! {
+  let by_writer = lines_of(s.look_every(0), false)
+  let straight = lines_of(s, true)
+  assert(straight.len() == by_writer.len(), "{name}: as many lines")
+  assert(straight.len() == 9, "{name}: every line is there")
+  for i in 0..straight.len() {
+    assert_eq(name + without_time(straight[i]), name + without_time(by_writer[i]))
+  }
+}
+
+fn test_the_same_lines_as_the_writer() -> ! {
+  let s = log.to_file(path()).level("debug")
+  check_same("json", s.json())
+  check_same("json with fixed values", s.json().with("app", "shop").with("city", "Québec"))
+  check_same("people", s)
+  check_same("people in colors", s.color("always"))
+  check_same("logfmt", s.logfmt())
+  // These need the writer for every line.
+  check_same_by_writer("a form of its own", s.form_by(fn(e) => e.message))
+  check_same_by_writer("own secrets", s.json().hide(["city"]))
+  check_same_by_writer("fixed values for people", s.with("app", "shop"))
+  check_same_by_writer("fixed values in logfmt", s.logfmt().with("app", "shop"))
+}
+
+fn check_same_by_writer(name: String, s: log.Setup) -> ! {
+  log.setup(s)
+  assert(not opens(), "{name}: no line goes straight")
+}
+
+// ================================================================ order and counts
+
+fn test_order_and_counts() -> ! {
+  log.setup(log.to_file(path()).json())
+  let long = "x".repeat(5_000)
+  for i in 0..3_000 {
+    // Now and then a line that is too long to go straight.
+    log.with("i", i).info(i % 100 == 50 ? long : "a line")
+  }
+  assert_eq(log.stats().lines, 3_000)
+  let lines = written()
+  assert_eq(lines.len(), 3_000)
+  for i in 0..3_000 {
+    assert(lines[i].ends_with(",\"i\":{i}\}"), "line {i} is at its place")
+  }
+}
+
+// ================================================================ files
+
+fn test_a_full_file() -> ! {
+  log.setup(log.to_file(path()).max_size("10KB"))
+  for _i in 0..1_000 {
+    log.info("a line of some length")
+  }
+  let _ = log.flush()
+  var lines = 0
+  for name in fs.list(fs.temp_dir()) {
+    let text = fs.read("{fs.temp_dir()}/{name}")
+    assert(text.len() <= 10 * 1024, "{name} has {text.len()} bytes")
+    lines += text.trim().split("\n").len()
+  }
+  assert_eq(lines, 1_000)
+}
+
+fn test_a_file_that_was_moved() -> ! {
+  log.setup(log.to_file(path()).look_every(20))
+  assert(opens(), "the lane opens")
+  fs.rename(path(), path() + ".old")
+  time.sleep(30)
+  log.info("after")
+  assert_eq(written().len(), 1)
+}
+
+// ================================================================ when something goes wrong
+
+fn logs_and_crashes() {
+  let _ = opens()
+  log.info("before the crash")
+  panic("out of milk")
+}
+
+// The process that crashes was the last to use the file, which closes it.
+fn test_a_process_that_crashes() -> ! {
+  log.setup(log.to_file(path()).json())
+  for message in ["short", "x".repeat(5_000)] {
+    let p = spawn logs_and_crashes()
+    let _ = p.wait()
+    log.info(message)
+    let lines = written()
+    assert(lines[lines.len() - 2].contains("before the crash"), "the line before it")
+    assert(lines[lines.len() - 1].contains(message), "and the one after it")
+  }
+  assert_eq(log.stats().lost, 0)
+}
+
+// Whoever has the lane may never bring it back (a process over its memory limit).
+fn test_a_lane_that_does_not_come_back() -> ! {
+  var few = log.Limits()
+  few.patience = 100
+  log.setup(log.to_file(path()).limits(few))
+  assert(opens(), "the lane opens")
+  let old = lanes().receive_within(100).value() ?? writer.Lane(0)
+  assert(old.until > 0, "the test has the lane")
+  let before = written().len()
+  log.info("without the lane")
+  log.info("and another")
+  assert(log.flush(), "the writer goes on without it")
+  assert_eq(written().len(), before + 2)
+  // It comes back after all, when there's a new one.
+  lanes().send(old)
+  for _i in 0..30 {
+    log.info("with two of them")
+  }
+  let _ = log.flush()
+  log.info("last")
+  assert_eq(written().len(), before + 33)
+  assert(opens(), "and it opens again")
+}
+
+// A line that couldn't be written: the writer opens the file again, also when
+// what it's asked next is no line.
+fn test_a_lane_that_failed() -> ! {
+  log.setup(log.to_file(path()))
+  assert(opens(), "the lane opens")
+  var lane = lanes().receive_within(100).value() ?? writer.Lane(0)
+  lane.failed = true
+  lanes().send(lane)
+  assert_eq(log.stats().lost, 0)
+  let before = written().len()
+  log.info("one more")
+  assert_eq(written().len(), before + 1)
+  assert(opens(), "and it opens again")
+}
+
+// ================================================================ changes while it runs
+
+fn test_the_screen() {
+  log.setup(log.to_screen())
+  assert(opens(), "the lane opens")
+}
+
+fn test_another_level() {
+  log.setup(log.to_output().level("info"))
+  assert(opens(), "the lane opens")
+  log.level("info/line")
+  assert(not opens(), "a text to look for needs the writer")
+  log.level("info")
+  assert(opens(), "and opens again")
+}

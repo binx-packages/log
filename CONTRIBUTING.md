@@ -16,14 +16,14 @@ Where things are:
 - `levels.bx`: which lines are wanted.
 - `shape.bx`: what a line looks like, and what is hidden in it.
 - `files.bx`: new files and old files.
-- `writer.bx`: the process that writes, its queue, and how every process finds it. Its first comment explains the ticket.
+- `writer.bx`: the process that writes, its queue, and how every process finds it. Its first comment explains the ticket. The comment above `Lane` explains the straight lane: how a process writes a line itself, and when it doesn't.
 
 Two rules hold for every change:
 
 - Without a queue, a line is written before the program goes on. `programs_test.bx` ends programs in every way to check it.
 - A line that isn't wanted costs next to nothing. Look at `binx bench` before and after, and at `python3 bench/run.py` (it needs Go and Rust).
 
-After a change in `writer.bx`, run `binx test --seeds 200 writer_test.bx` too: it tries 200 orders of the processes.
+After a change in `writer.bx`, run `binx test --seeds 200 writer_test.bx` and `binx test --seeds 200 straight_test.bx` too: each tries 200 orders of the processes.
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 

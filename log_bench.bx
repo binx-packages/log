@@ -17,7 +17,7 @@ fn bench_a_text_as_json() -> Int {
 }
 
 fn bench_one_value() -> Int {
-  log.with("city", "Laval").body.len()
+  log.with("city", "Laval").body().len()
 }
 
 fn bench_five_values() -> Int {
@@ -27,7 +27,7 @@ fn bench_five_values() -> Int {
     .with("items", 3)
     .with("paid", true)
     .with("customer", "cust_81")
-    .body
+    .body()
     .len()
 }
 

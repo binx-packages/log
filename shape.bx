@@ -16,7 +16,16 @@ import time
 
 // The values of `body` and one more. `value` is JSON.
 fn added(body: String, name: String, value: String) -> String {
-  is_plain_name(name) ? "{body},\"{name}\":{value}" : "{body},{json.encode(name)}:{value}"
+  "{body},\"{name_in_json(name)}\":{value}"
+}
+
+// A name as it is between the quotes of JSON.
+fn name_in_json(name: String) -> String {
+  if is_plain_name(name) {
+    return name
+  }
+  let all = json.encode(name)
+  all.slice(1, all.len() - 1)
 }
 
 private fn is_plain_name(name: String) -> Bool {
@@ -129,19 +138,22 @@ fn bare_name(name: String) -> String {
 /*
   Must the log look closer at this value before it's written? For a name that
   may be a secret or one of the line's own, and for a value with names inside.
-  Every value of every line comes here: the last two letters rule out nearly
-  all of them.
 */
 fn is_odd(name: String, value: String) -> Bool {
   let first = value.byte(0)
-  if first == 123 or first == 91 {
-    return true
-  }
+  first == 123 or first == 91 or is_odd_name(name)
+}
+
+// Every name of every line comes here: the last two letters rule out nearly all
+// of them. (127, 45 and 32 are _, - and a space, which don't count in a name.)
+private fn is_odd_name(name: String) -> Bool {
   let n = name.len()
   if n < 3 {
     return false
   }
-  let shortest = match (name.byte(n - 2) | 32) * 256 + (name.byte(n - 1) | 32) {
+  let last = name.byte(n - 1) | 32
+  let before = name.byte(n - 2) | 32
+  let shortest = match before * 256 + last {
     0x7264 -> 8                         // password
     0x7764 -> 3                         // passwd, pwd
     0x7365 -> 10                        // passphrase
@@ -160,9 +172,29 @@ fn is_odd(name: String, value: String) -> Bool {
     0x656C -> return name == "level"
     0x6765 -> return name == "message"
     0x7274 -> return name == "part"
-    _ -> return false
+    _ -> {
+      if last != 127 and last > 45 and before != 127 and before > 45 {
+        return false
+      }
+      3
+    }
   }
   n >= shortest and is_secret(name, SECRETS)
+}
+
+/*
+  Both questions at once, for `with`: 0 when the name can be written as it is
+  and nothing is odd, which is nearly always; 1 when it's odd; 2 when the name
+  isn't plain text for JSON.
+*/
+fn look_at(name: String, value: String) -> Int {
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if b < 32 or b == 34 or b == 92 {
+      return 2
+    }
+  }
+  is_odd(name, value) ? 1 : 0
 }
 
 // The same question for many values at once: any name that ends like a secret's
@@ -447,8 +479,8 @@ fn named(names: Map[String, String], name: String) -> String {
   called "level" is written "fields.level", or somebody else's text could change
   how serious a line looks.
 */
-fn json_line(l: Look, clock: Clock, level: Int, part: String, message: String, body: String, odd: Bool) -> String {
-  let at = clock.layout != "" and l.open != "\{" ? clock.now : ""
+fn json_line(l: Look, now: String, level: Int, part: String, message: String, body: String, odd: Bool) -> String {
+  let at = l.open == "\{" ? "" : now
   let of_part = part == "" or l.part_name == "" ? "" : added("", l.part_name, json.encode(part))
   let values = odd or l.renamed ? own_names_kept(body, l.names) : body
   "{l.open}{at}{l.middle[level]}{json.encode(message)}{of_part}{values}\}\n"
@@ -469,9 +501,9 @@ private fn own_names_kept(body: String, names: Map[String, String]) -> String {
 }
 
 // timestamp=2026-12-27T14:30:05.123Z level=info message="order placed" order=1437
-fn logfmt_line(l: Look, clock: Clock, level: Int, part: String, message: String, body: String) -> String {
+fn logfmt_line(l: Look, now: String, level: Int, part: String, message: String, body: String) -> String {
   var words: List[String] = []
-  let own = [clock.now, l.labels[level], message, part]
+  let own = [now, l.labels[level], message, part]
   for i in 0..OWN.len() {
     let name = named(l.names, OWN[i])
     if name != "" and (own[i] != "" or i == 2) {
@@ -506,8 +538,8 @@ private fn worded(text: String) -> String {
 }
 
 // 2026-12-27 14:30:05.123 INFO     db: order placed  order=1437 city=Laval
-fn people_line(l: Look, clock: Clock, level: Int, part: String, message: String, body: String) -> String {
-  let at = clock.now == "" ? "" : "{painted(l, clock.now, "time")} "
+fn people_line(l: Look, now: String, level: Int, part: String, message: String, body: String) -> String {
+  let at = now == "" ? "" : "{painted(l, now, "time")} "
   let label = painted(l, l.labels[level], levels.NAMES[level])
   let who = part == "" ? "" : "{painted(l, clean(part) + ":", "part")} "
   var words = ["{at}{label} {who}{clean(message)}"]
@@ -519,6 +551,60 @@ fn people_line(l: Look, clock: Clock, level: Int, part: String, message: String,
   let first = words.len() > 1 ? "{words[0]} " : words[0]
   words[0] = first
   words.join(" ") + "\n"
+}
+
+// ================================================================ the straight lane
+
+// What's before and after the milliseconds of a line.
+type Around {
+  start: String
+  after: String
+}
+
+// The letters of the forms, in the ticket: j, c (for people, in colors), l.
+let JSON = 106
+let COLORS = 99
+let LOGFMT = 108
+
+// How `clock` writes this second. With the `pieces` below it's the same line as
+// `json_line` and the others give.
+fn around_time(form: Int, clock: Clock) -> Around {
+  match form {
+    106 -> Around("\{\"timestamp\":\"{clock.start}.", "{clock.end}\",")
+    108 -> Around("timestamp={clock.start}.", "{clock.end} ")
+    99 -> Around("{esc()}[{PALETTE["time"] ?? ""}m{clock.start}.", "{clock.end}{esc()}[0m ")
+    _ -> Around("{clock.start}.", "{clock.end} ")
+  }
+}
+
+let IN_JSON = [
+  "", "\"level\":\"debug\",\"message\":", "\"level\":\"info\",\"message\":", "\"level\":\"notice\",\"message\":",
+  "\"level\":\"warn\",\"message\":", "\"level\":\"error\",\"message\":", "\"level\":\"critical\",\"message\":"
+]
+let FOR_PEOPLE = ["", "DEBUG   ", "INFO    ", "NOTICE  ", "WARN    ", "ERROR   ", "CRITICAL"]
+
+// The pieces of a line after its time; the values that are on every line go
+// between the two halves. All are joined at once, by who writes the line.
+type Pieces {
+  // The level, and what's said, with its part.
+  level: String
+  said: String
+  // The values, and the end.
+  values: String = ""
+  end: String = ""
+}
+
+fn pieces(form: Int, level: Int, part: String, message: String, body: String, odd: Bool) -> Pieces {
+  if form == JSON {
+    let said = part == "" ? json.encode(message) : "{json.encode(message)},\"part\":{json.encode(part)}"
+    return Pieces(IN_JSON[level], said, odd ? own_names_kept(hidden(body, SECRETS), {}) : body, "\}\n")
+  }
+  let shown = odd ? hidden(body, SECRETS) : body
+  if form == LOGFMT {
+    return Pieces("", logfmt_line(Look(log.Logfmt, {}, levels.NAMES, false, {}, false), "", level, part, message, shown))
+  }
+  let look = Look(log.People, {}, FOR_PEOPLE, form == COLORS, {}, false)
+  Pieces("", people_line(look, "", level, part, message, shown))
 }
 
 // ================================================================ colors
@@ -544,8 +630,11 @@ private fn painted(l: Look, text: String, what: String) -> String {
   if code == "" {
     return text
   }
-  let esc = String.from_bytes([27]) ?? ""
-  "{esc}[{code}m{text}{esc}[0m"
+  "{esc()}[{code}m{text}{esc()}[0m"
+}
+
+private fn esc() -> String {
+  String.from_bytes([27]) ?? ""
 }
 
 // ================================================================ your own form

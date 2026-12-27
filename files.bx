@@ -15,6 +15,7 @@ import log.{Files}
 import process
 import shape
 import time
+import writer
 
 // Where a destination is with its files.
 type State {
@@ -95,7 +96,7 @@ type State {
   }
 
   // Closes the file, for the next one or to try again from the start.
-  private var fn let_go(self) {
+  var fn let_go(self) {
     match self.open {
       some(f) -> f.close() catch _ {}
       none -> {}
@@ -137,6 +138,24 @@ type State {
     self.untidy = true
   }
 
+  // The lane for this file: until another day, or the next look at its name, and
+  // up to the size of a full one.
+  fn limits(self, lane: writer.Lane) -> writer.Lane {
+    var l = lane
+    match self.open {
+      some(_) -> l.file = self.open
+      none -> return writer.Lane(lane.turn)
+    }
+    let look_at = self.looked + self.files.look_ms * 1_000_000
+    l.from = l.from < self.looked ? self.looked : l.from
+    l.until = l.until < look_at ? l.until : look_at
+    l.until = l.until < self.until ? l.until : self.until
+    if self.files.most_bytes > 0 {
+      l.room = self.files.most_bytes - self.size
+    }
+    l
+  }
+
   private var fn tidy(self) {
     let f = self.files
     if f.compress or f.keep > 0 or f.keep_days > 0 or f.keep_bytes > 0 {
@@ -151,7 +170,7 @@ type State {
 // name. Gives the file it's in.
 private fn added(now: fs.File?, look: Bool, path: String, text: String, sync: Bool) -> fs.File! {
   let f = match now {
-    some(f) -> look ? still(f, path) : f
+    some(f) -> is_closed(f) ? opened(path) : look ? still(f, path) : f
     none -> opened(path)
   }
   f.write_text(text)
@@ -161,6 +180,19 @@ private fn added(now: fs.File?, look: Bool, path: String, text: String, sync: Bo
     f.flush()
   }
   f
+}
+
+/*
+  A process that crashes closes the files it was the last to use, and a line that
+  went straight (writer.bx) makes its process the last one. Writing nothing finds
+  out, and makes this process the last one.
+*/
+private fn is_closed(f: fs.File) -> Bool {
+  let still_open: ! = f.write_text("")
+  match still_open {
+    ok -> false
+    err(_) -> true
+  }
 }
 
 // The file, or a new one if somebody moved it away.

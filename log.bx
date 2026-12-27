@@ -28,28 +28,28 @@ import writer
 // ================================================================ writing a line
 
 fn debug(message: String) {
-  writer.put("", "", false, 0, "", levels.DEBUG, message)
+  writer.put("", none, levels.DEBUG, message)
 }
 
 fn info(message: String) {
-  writer.put("", "", false, 0, "", levels.INFO, message)
+  writer.put("", none, levels.INFO, message)
 }
 
 fn notice(message: String) {
-  writer.put("", "", false, 0, "", levels.NOTICE, message)
+  writer.put("", none, levels.NOTICE, message)
 }
 
 fn warn(message: String) {
-  writer.put("", "", false, 0, "", levels.WARN, message)
+  writer.put("", none, levels.WARN, message)
 }
 
 // An error. (`error` alone is a word of BinX, so a package can't have it.)
 fn err(message: String) {
-  writer.put("", "", false, 0, "", levels.ERROR, message)
+  writer.put("", none, levels.ERROR, message)
 }
 
 fn critical(message: String) {
-  writer.put("", "", false, 0, "", levels.CRITICAL, message)
+  writer.put("", none, levels.CRITICAL, message)
 }
 
 // A line at a level that comes as text: log.at("warn", "slow").
@@ -80,24 +80,70 @@ fn enabled(level: String) -> Bool {
   and used many times: `let db = log.part("db")`.
 */
 type Line {
-  // What's been given so far, as `shape` keeps it. Use the functions below.
+  // What's been given so far. Use the functions below.
   from: String = ""
-  body: String = ""
-  odd: Bool = false
   // How often: 0 always, -1 once, above 0 once in so many ms, below -1 one of
   // so many. `counted_as` is what's counted, or "" for the message.
   often: Int = 0
   counted_as: String = ""
+  odd: Bool = false
+  // The values, as `shape` keeps them; and the last ones, up to four, which are
+  // joined together: joining is most of the work of a line.
+  joined: String = ""
+  waiting: Int = 0
+  name1: String = ""
+  value1: String = ""
+  name2: String = ""
+  value2: String = ""
+  name3: String = ""
+  value3: String = ""
+  name4: String = ""
+  value4: String = ""
 
   // A value beside the message. Any value: a number, a text, a list, a type.
   fn with(self, name: String, value: Json) -> Line {
-    Line(
-      self.from,
-      shape.added(self.body, name, value),
-      self.odd or shape.is_odd(name, value),
-      self.often,
-      self.counted_as
-    )
+    var l = self
+    var safe = name
+    let looked = shape.look_at(name, value)
+    if looked > 0 {
+      l.odd = l.odd or looked == 1 or shape.is_odd(name, value)
+      safe = shape.name_in_json(name)
+    }
+    match l.waiting {
+      0 -> {
+        l.name1 = safe
+        l.value1 = value
+      }
+      1 -> {
+        l.name2 = safe
+        l.value2 = value
+      }
+      2 -> {
+        l.name3 = safe
+        l.value3 = value
+      }
+      3 -> {
+        l.name4 = safe
+        l.value4 = value
+      }
+      _ -> {
+        l.joined = "{l.joined},\"{l.name1}\":{l.value1},\"{l.name2}\":{l.value2},\"{l.name3}\":{l.value3},\"{l.name4}\":{l.value4},\"{safe}\":{value}"
+        l.waiting = -1
+      }
+    }
+    l.waiting++
+    l
+  }
+
+  // Every value so far: ,"order":1437,"city":"Laval".
+  fn body(self) -> String {
+    match self.waiting {
+      0 -> self.joined
+      1 -> "{self.joined},\"{self.name1}\":{self.value1}"
+      2 -> "{self.joined},\"{self.name1}\":{self.value1},\"{self.name2}\":{self.value2}"
+      3 -> "{self.joined},\"{self.name1}\":{self.value1},\"{self.name2}\":{self.value2},\"{self.name3}\":{self.value3}"
+      _ -> "{self.joined},\"{self.name1}\":{self.value1},\"{self.name2}\":{self.value2},\"{self.name3}\":{self.value3},\"{self.name4}\":{self.value4}"
+    }
   }
 
   // Every field of a type, or every key of a Map, as a value of its own.
@@ -107,8 +153,9 @@ type Line {
     }
     var l = self
     let all = shape.inside_of(values)
-    l.body = self.body + all
-    l.odd = self.odd or shape.is_odd_body(all)
+    l.joined = l.body() + all
+    l.waiting = 0
+    l.odd = l.odd or shape.is_odd_body(all)
     l
   }
 
@@ -150,7 +197,7 @@ type Line {
   }
 
   private fn put(self, level: Int, message: String) {
-    writer.put(self.from, self.body, self.odd, self.often, self.counted_as, level, message)
+    writer.put(self.from, self, level, message)
   }
 
   fn debug(self, message: String) {
@@ -220,11 +267,11 @@ fn with_all(values: Json) -> Line {
 }
 
 fn part(name: String) -> Line {
-  Line(from: name)
+  Line().part(name)
 }
 
 fn once() -> Line {
-  Line(often: -1)
+  Line().once()
 }
 
 fn every(ms: Int) -> Line {
@@ -272,9 +319,15 @@ fn forget_all() {
   process.remove(writer.SHARED)
 }
 
-private fn shared() -> Line {
+// What's kept in the process: 1 when a name needs a look, else 0, and the values.
+private type Shared {
+  body: String
+  odd: Bool
+}
+
+private fn shared() -> Shared {
   let kept = process.get(writer.SHARED) ?? "0"
-  Line(body: kept.slice(1, kept.len()), odd: kept.byte(0) == 49)
+  Shared(kept.slice(1, kept.len()), kept.byte(0) == 49)
 }
 
 private fn body_without(body: String, name: String) -> String {
@@ -501,7 +554,8 @@ type Limits {
 type Setup {
   targets: List[Target]
   zone_name: String = "UTC"
-  fixed: Line = Line()
+  fixed: String = ""
+  fixed_odd: Bool = false
   never_changes: Bool = false
   secrets: List[String] = shape.SECRETS
   own_secrets: Bool = false
@@ -704,7 +758,8 @@ type Setup {
   // A value on every line of the program.
   fn with(self, name: String, value: Json) -> Setup {
     var s = self
-    s.fixed = self.fixed.with(name, value)
+    s.fixed = shape.added(self.fixed, name, value)
+    s.fixed_odd = self.fixed_odd or shape.is_odd(name, value)
     s
   }
 

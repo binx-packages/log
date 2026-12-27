@@ -22,15 +22,15 @@ fn clock_of(s: log.Setup) -> shape.Clock {
 }
 
 fn people(s: log.Setup, part: String, message: String, l: log.Line) -> String {
-  shape.people_line(look_of(s), clock_of(s), levels.INFO, part, message, l.body)
+  shape.people_line(look_of(s), clock_of(s).now, levels.INFO, part, message, l.body())
 }
 
 fn as_json(s: log.Setup, part: String, message: String, l: log.Line) -> String {
-  shape.json_line(look_of(s), clock_of(s), levels.WARN, part, message, l.body, l.odd)
+  shape.json_line(look_of(s), clock_of(s).now, levels.WARN, part, message, l.body(), l.odd)
 }
 
 fn logfmt(s: log.Setup, part: String, message: String, l: log.Line) -> String {
-  shape.logfmt_line(look_of(s), clock_of(s), levels.ERROR, part, message, l.body)
+  shape.logfmt_line(look_of(s), clock_of(s).now, levels.ERROR, part, message, l.body())
 }
 
 type Item {
@@ -213,7 +213,7 @@ fn test_secrets_are_hidden_everywhere() {
     .with("empty", none_at_all())
     .with("names", ["hunter2, x", "b"])
   assert_eq(
-    shape.hidden(l.body, shape.SECRETS),
+    shape.hidden(l.body(), shape.SECRETS),
     ',"password":"[hidden]","login":{"user":"ana","password":"[hidden]"},"logins":[{"user":"ana","password":"[hidden]"},{"user":"rui","password":"[hidden]"}],"empty":{},"names":["hunter2, x","b"]'
   )
   assert_eq(shape.hidden(',"pin":1,"password":2', ["pin", ""]), ',"pin":"[hidden]","password":2')
@@ -249,12 +249,12 @@ fn test_long_texts_are_cut() {
 
 fn test_values_come_apart_and_together() {
   let l = log.with("a", "x\"y,:\{").with("b", [1, 2]).with("c\"d", none_of()).with("e", true)
-  let fields = shape.fields_of(l.body)
+  let fields = shape.fields_of(l.body())
   assert_eq(
     fields,
     [log.Field("a", '"x\"y,:{"'), log.Field("b", "[1,2]"), log.Field("c\"d", "null"), log.Field("e", "true")]
   )
-  assert_eq(shape.body_of(fields), l.body)
+  assert_eq(shape.body_of(fields), l.body())
   assert_eq(fields[0].text(), "x\"y,:\{")
   assert_eq(fields[1].text(), "[1,2]")
   assert_eq(shape.plain('"é"'), "é")
