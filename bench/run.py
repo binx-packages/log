@@ -8,7 +8,7 @@ env_logger and tracing (Rust).
 
 Each library runs as it comes (a line is written before the program goes on)
 and tuned (lines wait in memory and are written together). They take turns,
-three rounds, and the best of each counts. Nanoseconds a line; with 8 workers,
+five rounds, and the best of each counts. Nanoseconds a line; with 8 workers,
 the time of all the lines divided by how many there were.
 """
 
@@ -18,8 +18,8 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LINES = 60_000
-ROUNDS = 3
+LINES = 40_000
+ROUNDS = 5
 
 # name, program, its library, as it comes, tuned
 LIBRARIES = [
