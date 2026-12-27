@@ -1,0 +1,261 @@
+/*
+  shape_test.bx: the forms of a line, the time, and what is never shown.
+*/
+
+import json
+import levels
+import log
+import shape
+import time
+
+// 2026-12-27 14:30:05.123 UTC.
+let NS = 1_798_381_805_123_456_789
+
+fn look_of(s: log.Setup) -> shape.Look {
+  shape.look(s.targets[0], s.targets[0].color == "always", shape.clock(shape.time_of(s.targets[0]), none).is_number())
+}
+
+fn clock_of(s: log.Setup) -> shape.Clock {
+  var c = shape.clock(shape.time_of(s.targets[0]), none)
+  c.set(NS)
+  c
+}
+
+fn people(s: log.Setup, part: String, message: String, l: log.Line) -> String {
+  shape.people_line(look_of(s), clock_of(s), levels.INFO, part, message, l.body)
+}
+
+fn as_json(s: log.Setup, part: String, message: String, l: log.Line) -> String {
+  shape.json_line(look_of(s), clock_of(s), levels.WARN, part, message, l.body, l.odd)
+}
+
+fn logfmt(s: log.Setup, part: String, message: String, l: log.Line) -> String {
+  shape.logfmt_line(look_of(s), clock_of(s), levels.ERROR, part, message, l.body)
+}
+
+type Item {
+  name: String
+  cents: Int
+  note: String?
+}
+
+// ================================================================ for people
+
+fn test_a_line_for_people() {
+  let s = log.to_screen()
+  assert_eq(people(s, "", "order placed", log.Line()), "2026-12-27 14:30:05.123 INFO     order placed\n")
+  assert_eq(
+    people(s, "db", "order placed", log.with("order", 1437).with("city", "Trois-Rivières")),
+    "2026-12-27 14:30:05.123 INFO     db: order placed  order=1437 city=Trois-Rivières\n"
+  )
+  assert_eq(
+    people(s.time("HH:mm"), "", "hi", log.with("a", "x y").with("b", "").with("c", "k=v").with("d", Item("latte", 525, none))),
+    "14:30 INFO     hi  a=\"x y\" b=\"\" c=\"k=v\" d=\{\"name\":\"latte\",\"cents\":525,\"note\":null\}\n"
+  )
+  assert_eq(people(s.time(""), "", "hi", log.Line()).slice(0, 4), "INFO")
+}
+
+fn test_colors() {
+  let esc = String.from_bytes([27]) ?? ""
+  let s = log.to_screen().color("always").time("HH:mm")
+  assert_eq(
+    people(s, "db", "hi", log.with("n", 1)),
+    "{esc}[2m14:30{esc}[0m {esc}[32mINFO    {esc}[0m {esc}[1mdb:{esc}[0m hi  {esc}[2mn={esc}[0m1\n"
+  )
+  let other = s.colors({"info": "34", "time": ""})
+  assert_eq(people(other, "", "hi", log.Line()), "14:30 {esc}[34mINFO    {esc}[0m hi\n")
+}
+
+// ================================================================ JSON
+
+fn test_a_json_line() {
+  let s = log.to_screen().json()
+  assert_eq(
+    as_json(s, "", "order placed", log.with("order", 1437).with("total", 19.5)),
+    '{"timestamp":"2026-12-27T14:30:05.123Z","level":"warn","message":"order placed","order":1437,"total":19.5}' + "\n"
+  )
+  assert_eq(
+    as_json(s, "db", "a \"b\"\nc", log.Line()),
+    '{"timestamp":"2026-12-27T14:30:05.123Z","level":"warn","message":"a \"b\"\nc","part":"db"}' + "\n"
+  )
+}
+
+fn test_other_names_in_json() {
+  let google = log.to_screen().json().names({"level": "severity", "timestamp": "time"}).level_names({"warn": "WARNING"})
+  assert_eq(
+    as_json(google, "", "slow", log.with("severity", "DEBUG").with("level", 3)),
+    '{"time":"2026-12-27T14:30:05.123Z","severity":"WARNING","message":"slow","fields.severity":"DEBUG","level":3}' + "\n"
+  )
+  let little = log.to_screen().json().names({"level": "", "timestamp": "", "part": ""})
+  assert_eq(as_json(little, "db", "slow", log.Line()), '{"message":"slow"}' + "\n")
+  let number = log.to_screen().json().time("unix_ms").names({"level": ""})
+  assert_eq(as_json(number, "", "slow", log.Line()), '{"timestamp":1798381805123,"message":"slow"}' + "\n")
+}
+
+// Somebody's value can't take the place of the line's own.
+fn test_a_value_called_level() {
+  let l = log.with("level", "debug").with("message", "nothing to see").with("timestamp", 0).with("part", "x")
+  assert_eq(
+    as_json(log.to_screen().json(), "", "hi", l),
+    '{"timestamp":"2026-12-27T14:30:05.123Z","level":"warn","message":"hi","fields.level":"debug","fields.message":"nothing to see","fields.timestamp":0,"fields.part":"x"}' + "\n"
+  )
+}
+
+type Read {
+  message: String
+  city: String
+}
+
+// Whatever is in it, a line stays one line of JSON that reads back the same.
+fn test_json_reads_back() -> ! {
+  let hostile = "a\nb\r\"\\\t\0 é 🍁 \{\}[],:"
+  let line = as_json(log.to_screen().json(), hostile, hostile, log.with("city", hostile).with("a\"b\n", hostile))
+  assert_eq(line.find("\n") ?? -1, line.len() - 1)
+  let back: Read = json.decode(line)
+  assert_eq(back, Read(hostile, hostile))
+}
+
+// ================================================================ logfmt
+
+fn test_logfmt() {
+  let s = log.to_screen().logfmt()
+  assert_eq(
+    logfmt(s, "db", "order placed", log.with("order", 1437).with("a b=\"c\"", "x y").with("", none_of()).with("level", 1)),
+    "timestamp=2026-12-27T14:30:05.123Z level=error message=\"order placed\" part=db order=1437 a_b__c_=\"x y\" _=null fields.level=1\n"
+  )
+  assert_eq(logfmt(s.names({"timestamp": "", "message": "msg"}), "", "", log.Line()), "level=error msg=\"\"\n")
+}
+
+fn none_of() -> Int? {
+  none
+}
+
+// ================================================================ the time
+
+fn time_as(layout: String, zone: time.Zone?, ns: Int) -> String {
+  var c = shape.clock(layout, zone)
+  c.set(ns)
+  c.now
+}
+
+fn test_the_time() -> ! {
+  let montreal = time.zone("America/Montreal")
+  assert_eq(time_as("iso", none, NS), "2026-12-27T14:30:05.123Z")
+  assert_eq(time_as("iso", montreal, NS), "2026-12-27T09:30:05.123-05:00")
+  assert_eq(time_as("YYYY-MM-DD HH:mm:ss.SSS", montreal, NS), "2026-12-27 09:30:05.123")
+  assert_eq(time_as("HH:mm:ss", none, NS), "14:30:05")
+  assert_eq(time_as("ss.SSSSSS", none, NS), "05.123456")
+  assert_eq(time_as("unix", none, NS), "1798381805")
+  assert_eq(time_as("unix_ms", none, NS), "1798381805123")
+  assert_eq(time_as("unix_ns", none, NS), "1798381805123456789")
+}
+
+// The text is kept from line to line: it must change when the time does.
+fn test_the_clock_goes_on() {
+  var c = shape.clock("iso", none)
+  var seen: List[String] = []
+  for ns in [NS, NS + 1, NS + 2_000_000, NS + 877_000_000, NS, NS - 116_000_000] {
+    c.set(ns)
+    seen.push(c.now.slice(17, 24))
+  }
+  assert_eq(seen, ["05.123Z", "05.123Z", "05.125Z", "06.000Z", "05.123Z", "05.007Z"])
+  var d = shape.clock("ss.SSSSSS", none)
+  d.set(NS)
+  d.set(NS + 1000)
+  assert_eq(d.now, "05.123457")
+}
+
+// ================================================================ what isn't shown
+
+fn test_names_of_the_line_itself() {
+  for name in ["timestamp", "level", "message", "part"] {
+    assert(shape.is_odd(name, "1"), name)
+  }
+  for name in ["stamp", "wheel", "page", "cart"] {
+    assert(not shape.is_odd(name, "1"), name)
+  }
+}
+
+fn test_names_of_secrets() {
+  for name in ["password", "db_password", "X-Api-Key", "apiKey", "access_token", "Authorization", "card number", "CVV"] {
+    assert("{name}: {shape.is_secret(name, shape.SECRETS)}" == "{name}: true", name)
+    assert(shape.is_odd(name, "\"x\""), "{name} is looked at")
+  }
+  for name in ["token_count", "password_changed_at", "city", "order", "monkey", "total", "tokens", "action", "a", ""] {
+    assert(not shape.is_secret(name, shape.SECRETS), name)
+    assert(not shape.is_odd(name, "\"x\""), "{name} isn't looked at")
+  }
+}
+
+// is_odd rules out nearly every name by its last letters: it must know the
+// ending of each secret.
+fn test_every_secret_is_looked_at() {
+  for name in shape.SECRETS {
+    assert(shape.is_odd(name, "1"), name)
+    assert(shape.is_odd(name.upper(), "1"), name)
+    assert(shape.is_odd_body(",\"a\":1,\"my_{name}\":1"), name)
+  }
+  assert(shape.is_odd_body(",\"a\":\{\"b\":1\}"), "a value with names inside")
+  assert(not shape.is_odd_body(",\"city\":\"Laval\",\"n\":1"), "nothing odd")
+  assert(not shape.is_odd_body(""), "nothing at all")
+}
+
+type Login {
+  user: String
+  password: String
+}
+
+fn test_secrets_are_hidden_everywhere() {
+  let l = log
+    .with("password", "hunter2")
+    .with("login", Login("ana", "hunter2"))
+    .with("logins", [Login("ana", "hunter2"), Login("rui", "hunter2")])
+    .with("empty", none_at_all())
+    .with("names", ["hunter2, x", "b"])
+  assert_eq(
+    shape.hidden(l.body, shape.SECRETS),
+    ',"password":"[hidden]","login":{"user":"ana","password":"[hidden]"},"logins":[{"user":"ana","password":"[hidden]"},{"user":"rui","password":"[hidden]"}],"empty":{},"names":["hunter2, x","b"]'
+  )
+  assert_eq(shape.hidden(',"pin":1,"password":2', ["pin", ""]), ',"pin":"[hidden]","password":2')
+}
+
+fn none_at_all() -> Map[String, Int] {
+  {}
+}
+
+fn test_text_that_moves_the_cursor() {
+  let codes = String.from_bytes([27, 91, 50, 74, 7, 127]) ?? ""
+  assert_eq(shape.clean("a\nb\r\tc{codes}d"), "a\\nb\\r\\tc\\u001b[2J\\u0007\\u007fd")
+  let csi = String.from_bytes([0xC2, 0x9B]) ?? ""
+  let turn = String.from_bytes([0xE2, 0x80, 0xAE]) ?? ""
+  let isolate = String.from_bytes([0xE2, 0x81, 0xA6]) ?? ""
+  assert_eq(shape.clean("{csi}{turn}{isolate}"), "\\u009b\\u202e\\u2066")
+  assert_eq(shape.clean("Montréal ça — 🍁"), "Montréal ça — 🍁")
+  assert_eq(
+    people(log.to_screen(), "a\n", "x\n2026-12-27 14:30:05.123 CRITICAL fake", log.with("k\n", "v\n")).split("\n").len(),
+    2
+  )
+}
+
+fn test_long_texts_are_cut() {
+  assert_eq(shape.shortened("Montréal", 100), "Montréal")
+  assert_eq(shape.shortened("Montréal", 6), "Montr... (4 more bytes)")
+  assert_eq(shape.shortened("é", 1), "... (2 more bytes)")
+  assert_eq(shape.shortened_values(',"a":"xxxxxxxxxx","b":1', 100), ',"a":"xxxxxxxxxx","b":1')
+  assert_eq(shape.shortened_values(',"a":"xxxxxxxxxx","b":1', 5), ',"a":"xxxxx... (5 more bytes)","b":1')
+}
+
+// ================================================================ values
+
+fn test_values_come_apart_and_together() {
+  let l = log.with("a", "x\"y,:\{").with("b", [1, 2]).with("c\"d", none_of()).with("e", true)
+  let fields = shape.fields_of(l.body)
+  assert_eq(
+    fields,
+    [log.Field("a", '"x\"y,:{"'), log.Field("b", "[1,2]"), log.Field("c\"d", "null"), log.Field("e", "true")]
+  )
+  assert_eq(shape.body_of(fields), l.body)
+  assert_eq(fields[0].text(), "x\"y,:\{")
+  assert_eq(fields[1].text(), "[1,2]")
+  assert_eq(shape.plain('"é"'), "é")
+}

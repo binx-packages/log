@@ -1,0 +1,138 @@
+/*
+  programs_test.bx: whole programs, built and run: many processes that write at
+  once, and every way a program can end.
+*/
+
+import command
+import fs
+import json
+import time
+
+type Line {
+  message: String
+  who: Int = -1
+  i: Int = -1
+  filler: String = ""
+  failure: String = ""
+}
+
+// Builds testdata/program, and gives the path of what can be run.
+fn built() -> String! {
+  let program = "{fs.temp_dir()}/program"
+  command.new("binx").args(["build", "main.bx", "-o", program]).dir("testdata/program").run()?.check()
+  program
+}
+
+// Each line must be whole JSON, with each number of each process once and in
+// order: nothing mixed, nothing lost, nothing twice. Gives the lines besides.
+fn others_after(text: String, lines: Int, processes: Int) -> List[String]! {
+  assert(text.ends_with("\n"), "the last line is whole")
+  var next = List.filled(processes, 0)
+  var others: List[String] = []
+  for one in text.trim().split("\n") {
+    let l: Line = json.decode(one)
+    if l.who < 0 {
+      others.push(l.message)
+      continue
+    }
+    assert_eq(l.i, next[l.who])
+    assert_eq(l.filler, "{l.who % 10}".repeat(500))
+    next[l.who]++
+  }
+  assert_eq(next, List.filled(processes, lines))
+  others
+}
+
+fn test_many_processes_never_mix_their_lines() -> ! {
+  let program = built()
+  for way in ["wait", "queue"] {
+    let file = "{fs.temp_dir()}/{way}.log"
+    command.new(program).args(["run", "200", "50", file, way]).run()?.check()
+    assert_eq(others_after(fs.read(file), 200, 50), [])
+    // To a pipe, where the system itself would mix long pieces.
+    let screen = command.new(program).args(["run", "200", "50", "-", way]).run()?.check()
+    assert_eq(others_after(screen.errors(), 200, 50), [])
+  }
+}
+
+type Ending {
+  way: String
+  code: Int
+  others: List[String]
+}
+
+// Without a queue, a line is written before the program goes on: it can end in
+// any way.
+fn test_nothing_is_lost_however_the_program_ends() -> ! {
+  let program = built()
+  let endings = [
+    Ending("returns", 0, []), Ending("fails", 1, []), Ending("panics", 101, []), Ending("exits", 3, []),
+    Ending("fatal", 1, ["out of beans"]), Ending("run-fails", 1, ["no more coffee"])
+  ]
+  for e in endings {
+    let file = "{fs.temp_dir()}/{e.way}.log"
+    let out = command.new(program).args([e.way, "50", "4", file, "wait"]).run()
+    assert_eq("{e.way}: {out.code}", "{e.way}: {e.code}")
+    assert_eq(others_after(fs.read(file), 50, 4), e.others)
+  }
+}
+
+// With one, log.run writes what waits.
+fn test_nothing_is_lost_with_a_queue() -> ! {
+  let program = built()
+  for way in ["run", "run-fails", "run-panics", "fatal"] {
+    let file = "{fs.temp_dir()}/{way}.log"
+    let out = command.new(program).args([way, "300", "4", file, "queue"]).run()
+    let others = others_after(fs.read(file), 300, 4)
+    match way {
+      "run" -> {
+        assert_eq(out.code, 0)
+        assert_eq(others, [])
+      }
+      "run-fails" -> assert_eq(others, ["no more coffee"])
+      "fatal" -> assert_eq(others, ["out of beans"])
+      _ -> assert(others.len() == 1 and others[0].contains("the program crashed: out of milk"), others.join(","))
+    }
+    assert_eq(out.code == 0, way == "run")
+  }
+}
+
+fn test_a_program_that_is_killed() -> ! {
+  let program = built()
+  for signal in ["TERM", "KILL"] {
+    let file = "{fs.temp_dir()}/{signal}.log"
+    let p = command.new(program).args(["killed", "50", "4", file, "wait"]).start()
+    for _i in 0..500 {
+      if fs.exists(file) and fs.read(file).split("\n").len() == 201 {
+        break
+      }
+      time.sleep(10)
+    }
+    command.new("kill").args(["-{signal}", "{p.id()}"]).run()?.check()
+    assert_eq(p.wait()?.signal, signal == "TERM" ? 15 : 9)
+    assert_eq(others_after(fs.read(file), 50, 4), [])
+  }
+}
+
+// Every line was written or counted, and the log says how many are missing.
+fn test_a_full_queue_that_drops() -> ! {
+  let program = built()
+  let file = "{fs.temp_dir()}/app.log"
+  let out = command.new(program).args(["dropped", "3000", "4", file, "drop"]).run()?.check()
+  let counts = out.output().trim().split(" ")
+  let written = counts[0].to_int() ?? 0
+  let dropped = counts[1].to_int() ?? 0
+  assert_eq(written + dropped, 12_000)
+  var told = 0
+  var lines = 0
+  for one in fs.read(file).trim().split("\n") {
+    let l: Line = json.decode(one)
+    if l.who >= 0 {
+      lines++
+    } else {
+      told += l.message.split(" ")[4].to_int() ?? 0
+    }
+  }
+  assert_eq(lines, written)
+  assert_eq(told, dropped)
+}

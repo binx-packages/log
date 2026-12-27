@@ -1,0 +1,411 @@
+/*
+  log_test.bx: writing lines, what every line carries, and reading them in a
+  test.
+*/
+
+import env
+import fs
+import json
+import levels
+import log
+import process
+import time
+
+// "info: order placed order=1437": a line in few words.
+fn short(e: log.Entry) -> String {
+  var words = ["{e.level}:", e.part == "" ? e.message : "[{e.part}] {e.message}"]
+  for f in e.fields {
+    words.push("{f.name}={f.text()}")
+  }
+  words.join(" ")
+}
+
+fn lines_of(work: fn()) -> List[String] {
+  var out: List[String] = []
+  for e in log.captured(work) {
+    out.push(short(e))
+  }
+  out
+}
+
+// ================================================================ writing
+
+fn test_every_level() {
+  let lines = lines_of(
+    fn() {
+      log.debug("a")
+      log.info("b")
+      log.notice("c")
+      log.warn("d")
+      log.err("e")
+      log.critical("f")
+      log.at("Warning", "g")
+      log.at("off", "never")
+      log.at("loud", "h")
+    }
+  )
+  assert_eq(lines, ["debug: a", "info: b", "notice: c", "warn: d", "error: e", "critical: f", "warn: g", "info: h"])
+}
+
+fn test_every_level_of_a_line() {
+  let lines = lines_of(
+    fn() {
+      let l = log.with("n", 1)
+      l.debug("a")
+      l.info("b")
+      l.notice("c")
+      l.warn("d")
+      l.error("e")
+      l.err("e")
+      l.critical("f")
+      l.at("fatal", "g")
+    }
+  )
+  assert_eq(
+    lines,
+    [
+      "debug: a n=1", "info: b n=1", "notice: c n=1", "warn: d n=1", "error: e n=1", "error: e n=1", "critical: f n=1",
+      "critical: g n=1"
+    ]
+  )
+}
+
+type Order {
+  id: Int
+  city: String
+  note: String?
+}
+
+fn no_note() -> String? {
+  none
+}
+
+fn test_any_value() {
+  let lines = lines_of(
+    fn() {
+      log
+        .with("order", 1437)
+        .with("city", "Laval")
+        .with("paid", true)
+        .with("total", 14.37)
+        .with("lines", ["latte", "croissant"])
+        .with("note", no_note())
+        .with("all", Order(1, "Laval", none))
+        .info("order placed")
+      log.with_all(Order(2, "Quebec", "rush")).info("another")
+      log.with_all({"b": 1, "a": 2}).info("a Map")
+      log.with_all(5).info("a number")
+      log.with("x", 1).with_all(empty()).info("nothing")
+    }
+  )
+  assert_eq(
+    lines,
+    [
+      'info: order placed order=1437 city=Laval paid=true total=14.37 lines=["latte","croissant"] note=null all={"id":1,"city":"Laval","note":null}',
+      "info: another id=2 city=Quebec note=rush", "info: a Map b=1 a=2", "info: a number value=5", "info: nothing x=1"
+    ]
+  )
+}
+
+fn empty() -> Map[String, Int] {
+  {}
+}
+
+fn test_secrets_never_reach_the_log() {
+  let lines = lines_of(
+    fn() {
+      log.with("password", "hunter2").with_all({"api_key": "hunter2", "city": "Laval"}).info("signed in")
+      log.share("token", "hunter2")
+      log.info("shared")
+    }
+  )
+  assert_eq(lines, ["info: signed in password=[hidden] api_key=[hidden] city=Laval", "info: shared token=[hidden]"])
+}
+
+fn test_a_part() {
+  let lines = lines_of(
+    fn() {
+      let db = log.part("db")
+      db.info("connected")
+      db.with("ms", 4).debug("select")
+      log.with("a", 1).part("http").warn("slow")
+    }
+  )
+  assert_eq(lines, ["info: [db] connected", "debug: [db] select ms=4", "warn: [http] slow a=1"])
+}
+
+fn fails(kind: Int) -> ! {
+  match kind {
+    0 -> NotFound("a")
+    1 -> Invalid("b", {"city": "can't be empty"})
+    2 -> Unauthorized("c")
+    3 -> Forbidden("d")
+    4 -> Conflict("e")
+    5 -> Unavailable("f")
+    _ -> error("g")
+  }
+}
+
+fn test_a_failure() {
+  let lines = lines_of(
+    fn() {
+      for kind in 0..7 {
+        fails(kind) catch e {
+          log.failure(e)
+        }
+      }
+    }
+  )
+  assert_eq(
+    lines,
+    [
+      "error: a kind=NotFound", 'error: b kind=Invalid fields={"city":"can\'t be empty"}'.replace("\\'", "'"),
+      "error: c kind=Unauthorized", "error: d kind=Forbidden", "error: e kind=Conflict", "error: f kind=Unavailable",
+      "error: g kind=Failed"
+    ]
+  )
+}
+
+// ================================================================ how often
+
+fn test_once_every_and_one_in() {
+  let lines = lines_of(
+    fn() {
+      for i in 0..5 {
+        log.once().info("one time")
+        log.with("n", 1).once().warn("one time")
+        log.every(60_000).info("each minute")
+        log.one_in(2).info("each second one")
+        log.once().by("same").info("message {i}")
+        log.every(0).with("i", i).debug("always")
+        log.one_in(1).part("p").debug("always")
+      }
+    }
+  )
+  var counts: Map[String, Int] = {}
+  for l in lines {
+    counts[l.slice(0, 13)] = (counts[l.slice(0, 13)] ?? 0) + 1
+  }
+  assert_eq(
+    counts,
+    {
+      "info: one tim": 1, "warn: one tim": 1, "info: each mi": 1, "info: each se": 3, "info: message": 1,
+      "debug: always": 5, "debug: [p] al": 5
+    }
+  )
+  assert(lines.contains("info: each second one skipped=1"), "what was left out is told")
+}
+
+fn test_every_says_what_it_left_out() {
+  let lines = lines_of(
+    fn() {
+      for i in 0..3 {
+        log.every(50).info("slow {i % 1}")
+      }
+      time.sleep(60)
+      log.every(50).info("slow 0")
+    }
+  )
+  assert_eq(lines, ["info: slow 0", "info: slow 0 skipped=2"])
+}
+
+// ================================================================ on every line
+
+fn child(done: Channel[Bool]) {
+  log.info("child")
+  log.share("child", true)
+  done.send(true)
+}
+
+fn test_shared_values_follow_the_work() {
+  let lines = lines_of(
+    fn() {
+      log.forget("nothing")
+      log.share("request", "r1")
+      log.share("customer", 81)
+      log.with("a", 1).info("parent")
+      let done: Channel[Bool] = channel()
+      spawn child(done)
+      let _ = done.receive()
+      log.share("customer", 82)
+      log.info("the child's values stay with it")
+      log.forget("request")
+      log.info("one less")
+      log.forget_all()
+      log.info("none")
+    }
+  )
+  assert_eq(
+    lines,
+    [
+      "info: parent a=1 request=r1 customer=81", "info: child request=r1 customer=81",
+      "info: the child's values stay with it request=r1 customer=82", "info: one less customer=82", "info: none"
+    ]
+  )
+}
+
+// ================================================================ a web request
+
+fn test_a_request() {
+  let lines = log.captured(
+    fn() {
+      let r = log.request("GET", "/orders/1", "abc-1.2_Z")
+      log.info("inside")
+      r.done(200)
+      for id in ["", "a b", "x".repeat(65), "é", "a\n"] {
+        let made = log.request("GET", "/", id)
+        assert(made.id != id and made.id.len() == 16, "a new one for {id}")
+        made.done(500)
+      }
+      for kind in 0..7 {
+        fails(kind) catch e {
+          log.request("POST", "/orders", "x").failed(e)
+        }
+      }
+    }
+  )
+  assert_eq(short(lines[0]), "info: inside request=abc-1.2_Z")
+  assert_eq(lines[1].text("status") ?? "", "200")
+  assert_eq(lines[1].message, "GET /orders/1")
+  assert(((lines[1].text("ms") ?? "").to_int() ?? -1) >= 0, "how long it took")
+  assert_eq(lines[2].level, "error")
+  var statuses: List[String] = []
+  for e in lines.slice(7, 14) {
+    statuses.push("{e.level} {e.text("status") ?? ""}")
+  }
+  assert_eq(statuses, ["info 404", "info 422", "info 401", "info 403", "info 409", "error 503", "error 500"])
+  assert_eq(lines[8].text("failure") ?? "", "b")
+}
+
+// ================================================================ in tests
+
+fn test_captured_leaves_the_log_as_it_was() -> ! {
+  let dir = fs.temp_dir()
+  log.setup(log.to_file("{dir}/app.log").time("").level("info"))
+  log.info("before")
+  let lines = lines_of(
+    fn() {
+      log.info("inside")
+      // An app that sets its log up in a test is still being captured.
+      log.setup(log.to_file("{dir}/other.log"))
+      log.level("off")
+      let inner = lines_of(fn() => log.info("deeper"))
+      assert_eq(inner, ["info: deeper"])
+      log.debug("still inside")
+    }
+  )
+  log.info("after")
+  assert_eq(lines, ["info: inside", "debug: still inside"])
+  assert_eq(fs.read("{dir}/app.log"), "INFO     before\nINFO     after\n")
+  assert_eq(fs.list(dir), ["app.log"])
+}
+
+fn test_a_fake_log() {
+  log.fake()
+  log.assert_nothing_logged()
+  log.with("order", 1437).info("order placed")
+  log.assert_logged("info", "placed")
+  log.assert_not_logged("warn", "placed")
+  log.assert_not_logged("info", "refused")
+  assert_eq(log.logged()[0].text("order") ?? "", "1437")
+  assert_eq(log.logged()[0].text("city") ?? "none", "none")
+  log.stop_faking()
+  log.info("on the screen again")
+}
+
+// test-panic: log.fatal ended the program, with exit code 1
+fn test_fatal_in_a_test() {
+  log.fake()
+  log.fatal("no database")
+}
+
+// test-panic: no warn line says "refused". Logged: info: order placed, debug: x
+fn test_assert_logged_says_what_there_was() {
+  log.fake()
+  log.info("order placed")
+  log.debug("x")
+  log.assert_logged("warn", "refused")
+}
+
+// test-panic: Nothing was logged.
+fn test_assert_logged_without_lines() {
+  log.fake()
+  log.assert_logged("warn", "refused")
+}
+
+// test-panic: a info line says "placed"
+fn test_assert_not_logged_fails() {
+  log.fake()
+  log.info("order placed")
+  log.assert_not_logged("info", "placed")
+}
+
+// test-panic: something was logged. Logged: info: order placed
+fn test_assert_nothing_logged_fails() {
+  log.fake()
+  log.info("order placed")
+  log.assert_nothing_logged()
+}
+
+// test-panic: call log.fake() first
+fn test_logged_without_a_fake() {
+  print("{log.logged().len()}")
+}
+
+// ================================================================ a line on its own
+
+fn test_a_line_as_text() {
+  let e = log.Entry(time.date_time(2026, 12, 27, 14, 30, 5), "warn", "db", "slow\n", [log.Field("ms", "40")])
+  assert_eq(log.as_text(e), "2026-12-27 14:30:05.000 WARN     db: slow\\n  ms=40")
+  assert_eq(log.as_json(e), '{"timestamp":"2026-12-27T14:30:05.000Z","level":"warn","message":"slow\n","part":"db","ms":40}')
+  assert_eq(log.as_text(log.Entry(e.time, "info", "", "no values")), "2026-12-27 14:30:05.000 INFO     no values")
+  let changed = e.with("ms", 50).with("city", "Laval").without("x")
+  assert_eq(changed.fields, [log.Field("ms", "50"), log.Field("city", '"Laval"')])
+  assert_eq(log.clean("a\nb"), "a\\nb")
+}
+
+// ================================================================ settings
+
+fn test_sizes() {
+  for size in ["1", "1 B", "2K", "2 kb", "3 MB", "3m", "1 GB", "1G"] {
+    assert_eq(log.to_file("a").max_size(size).problems, [])
+  }
+  assert_eq(log.to_file("a").max_size("100 MB").targets[0].files.most_bytes, 104_857_600)
+  assert_eq(log.to_file("a").keep_size("2 KB").targets[0].files.keep_bytes, 2048)
+  let bad = log.to_file("a").max_size("big").keep_size("5 TB").max_size("0").max_size("").max_size("99999999999999 GB")
+  assert_eq(bad.problems.len(), 5)
+  assert_eq(bad.targets[0].files.most_bytes, 0)
+  assert_eq(log.to_screen().and(bad).problems.len(), 5)
+}
+
+// A setting is for every destination to its left.
+fn test_settings_go_to_the_left() {
+  let s = log.to_screen().level("warn").and(log.to_file("a.log").level("debug").daily(14)).color("never")
+  assert_eq(s.targets[0].wanted, "warn")
+  assert_eq(s.targets[1].wanted, "debug")
+  assert_eq(s.targets[1].files, log.Files(path: "a.log", every: "day", keep: 14))
+  assert_eq(s.targets[0].color + s.targets[1].color, "nevernever")
+}
+
+fn test_a_level_from_the_environment() -> ! {
+  env.set("SHOP_LOG", "debug")
+  assert_eq(log.to_screen().level_from("SHOP_LOG", "warn").targets[0].wanted, "debug")
+  env.set("SHOP_LOG", " ")
+  assert_eq(log.to_screen().level_from("SHOP_LOG", "warn").targets[0].wanted, "warn")
+}
+
+type Told {
+  level: String
+  message: String
+}
+
+fn test_a_value_on_every_line_of_the_program() -> ! {
+  let dir = fs.temp_dir()
+  log.setup(log.to_file("{dir}/a.log").json().time("").with("service", "shop").with("db", {"password": "hunter2"}))
+  log.with("a", 1).info("hi")
+  assert_eq(fs.read("{dir}/a.log"), '{"level":"info","message":"hi","service":"shop","db":{"password":"[hidden]"},"a":1}' + "\n")
+  let told: Told = json.decode(fs.read("{dir}/a.log"))
+  assert_eq(told, Told("info", "hi"))
+  assert_eq(process.stats().crashed, 0)
+  assert_eq(levels.NAMES.len(), 8)
+}

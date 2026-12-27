@@ -1,0 +1,548 @@
+/*
+  writer_test.bx: the process that writes: its queue, its destinations, what
+  happens when one of them fails, and changes while the program runs.
+*/
+
+import env
+import fs
+import io
+import log
+import process
+import time
+import writer
+
+fn all_of(got: Channel[String]) -> List[String] {
+  var out: List[String] = []
+  while true {
+    match got.receive_within(0) {
+      Message(m) -> out.push(m)
+      _ -> return out
+    }
+  }
+}
+
+// The file app.log of the test's own folder, without the time.
+fn file() -> log.Setup! {
+  log.to_file("{fs.temp_dir()}/app.log").time("")
+}
+
+fn written() -> List[String]! {
+  let text = fs.read("{fs.temp_dir()}/app.log")
+  text == "" ? [] : text.trim().split("\n")
+}
+
+// A destination that keeps what it's given, to look at it.
+type Kept implements log.Place {
+  got: Channel[List[log.Entry]]
+
+  fn write(self, lines: List[log.Entry]) -> ! {
+    self.got.send(lines)
+  }
+}
+
+// One that waits, fails or crashes, as the message says.
+type Moody implements log.Place {
+  got: Channel[String]
+
+  fn write(self, lines: List[log.Entry]) -> ! {
+    let m = lines[0].message
+    if m.starts_with("slow") {
+      time.sleep(200)
+    }
+    if m == "fail" {
+      return Unavailable("the network is down")
+    }
+    if m == "crash" {
+      panic("oh no")
+    }
+    if m == "stop" {
+      process.current().stop_with("enough")
+      time.sleep(1000)
+    }
+    for l in lines {
+      self.got.send(l.message)
+    }
+  }
+}
+
+// ================================================================ which lines
+
+fn test_levels_and_parts() -> ! {
+  log.setup(file().level("warn,db=debug,db.pool=off"))
+  log.info("no")
+  log.warn("yes")
+  log.part("db").debug("yes, db")
+  log.part("db.pool").critical("no, the pool")
+  log.part("db.query").debug("yes, a part of db")
+  log.part("mail").info("no, mail")
+  log.part("mail").err("yes, mail")
+  assert_eq(
+    written(),
+    ["WARN     yes", "DEBUG    db: yes, db", "DEBUG    db.query: yes, a part of db", "ERROR    mail: yes, mail"]
+  )
+  assert(log.part("db").enabled("debug"), "db wants debug")
+  assert(not log.part("db.pool").enabled("critical"), "the pool wants nothing")
+  assert(not log.enabled("info"), "the rest starts at warn")
+  assert(log.enabled("warn"), "warn")
+  assert(not log.enabled("off"), "off is no level for a line")
+}
+
+fn test_the_variable_log() -> ! {
+  env.set("LOG", "error,db=debug")
+  log.setup(file())
+  log.warn("no")
+  log.part("db").debug("yes")
+  env.set("LOG", "")
+  log.setup(file())
+  log.debug("no")
+  log.info("info is the usual level")
+  assert_eq(written(), ["DEBUG    db: yes", "INFO     info is the usual level"])
+}
+
+fn test_each_destination_has_its_level() -> ! {
+  let dir = fs.temp_dir()
+  let errors = log.to_file("{dir}/errors.log").level("error")
+  let quiet = log.to_file("{dir}/quiet.log").level("debug").below("warn")
+  log.setup(file().level("debug/order").and(errors).and(quiet))
+  log.info("order placed")
+  log.err("order refused")
+  log.debug("other")
+  assert_eq(written(), ["INFO     order placed", "ERROR    order refused"])
+  assert_eq(fs.read("{dir}/errors.log").split("\n").len(), 2)
+  assert_eq(fs.read("{dir}/quiet.log").split("\n").len(), 3)
+}
+
+// Every process follows a new level, also those that run already.
+fn waits_then_logs(go: Channel[Bool], done: Channel[Bool]) {
+  log.debug("child 1")
+  done.send(true)
+  let _ = go.receive()
+  log.debug("child 2")
+  done.send(true)
+}
+
+fn test_another_level_while_it_runs() -> ! {
+  log.setup(file().level("info"))
+  let go: Channel[Bool] = channel()
+  let done: Channel[Bool] = channel()
+  spawn waits_then_logs(go, done)
+  let _ = done.receive()
+  log.level("debug")
+  go.send(true)
+  let _ = done.receive()
+  log.level("debug")
+  log.debug("parent")
+  log.level("error,db=info")
+  log.warn("no")
+  log.part("db").info("yes")
+  log.level("")
+  log.debug("no")
+  log.info("as at first")
+  assert_eq(written(), ["DEBUG    child 2", "DEBUG    parent", "INFO     db: yes", "INFO     as at first"])
+}
+
+fn test_a_level_that_never_changes() -> ! {
+  log.setup(file().level("info,db=debug").fixed_level())
+  log.level("debug")
+  log.debug("no")
+  log.part("db").debug("yes")
+  log.info("yes")
+  log.setup(file().level("debug"))
+  log.debug("another setup")
+  assert_eq(written(), ["DEBUG    db: yes", "INFO     yes", "DEBUG    another setup"])
+}
+
+fn test_a_level_before_any_setup() {
+  log.level("off")
+  assert(not log.enabled("critical"), "nothing at all")
+}
+
+fn test_another_setup_while_it_runs() -> ! {
+  let dir = fs.temp_dir()
+  log.setup(log.to_file("{dir}/first.log").time("").queued(100))
+  for i in 0..50 {
+    log.info("{i}")
+  }
+  log.setup(file())
+  log.info("second")
+  assert_eq(fs.read("{dir}/first.log").split("\n").len(), 51)
+  assert_eq(written(), ["INFO     second"])
+}
+
+fn starts_the_log(done: Channel[Bool]) {
+  log.debug("nothing")
+  done.send(true)
+}
+
+// Nobody called `setup`, and many processes log at the same time.
+fn test_many_first_lines_at_once() {
+  let done: Channel[Bool] = channel()
+  for _i in 0..200 {
+    spawn starts_the_log(done)
+  }
+  for _i in 0..200 {
+    let _ = done.receive()
+  }
+  log.info("one writer for all")
+  assert_eq(log.stats().lines, 1)
+}
+
+// ================================================================ how many
+
+fn test_sampling() -> ! {
+  log.setup(file().sample(2, 3).sample_each(60_000))
+  for _i in 0..9 {
+    log.info("again")
+  }
+  log.info("other")
+  log.once().info("once")
+  let s = log.stats()
+  assert_eq(s, log.Stats(lines: 11, left_out: 5))
+  assert_eq(
+    written(),
+    ["INFO     again", "INFO     again", "INFO     again  skipped=2", "INFO     again  skipped=2", "INFO     other", "INFO     once"]
+  )
+}
+
+fn test_sampling_starts_again() -> ! {
+  log.setup(file().sample(1, 0).sample_each(30))
+  log.info("a")
+  log.info("a")
+  time.sleep(40)
+  log.info("a")
+  assert_eq(written(), ["INFO     a", "INFO     a  skipped=1"])
+}
+
+// A program that puts numbers in its messages can't fill the memory.
+fn test_what_is_remembered_has_a_limit() -> ! {
+  log.setup(file().limits(log.Limits(remembered: 3)))
+  for m in ["a", "b", "c", "a", "d", "a"] {
+    log.once().info(m)
+  }
+  assert_eq(written(), ["INFO     a", "INFO     b", "INFO     c", "INFO     d", "INFO     a"])
+}
+
+// ================================================================ the queue
+
+fn test_a_queue() -> ! {
+  log.setup(file().queued(1000))
+  for i in 0..5000 {
+    log.with("i", i).info("line")
+  }
+  assert(log.flush(), "all written")
+  let lines = written()
+  assert_eq(lines.len(), 5000)
+  assert_eq(lines[4999], "INFO     line  i=4999")
+  assert_eq(log.stats(), log.Stats(lines: 5000))
+}
+
+fn test_a_serious_line_does_not_wait() -> ! {
+  log.setup(file().queued(1000))
+  log.info("a")
+  log.err("b")
+  assert_eq(written(), ["INFO     a", "ERROR    b"])
+  log.setup(file().queued(1000).wait_from("info"))
+  log.info("c")
+  assert_eq(written().len(), 3)
+}
+
+// The writer is busy with a slow form: the queue of 5 fills, the rest is
+// dropped, and the log says so.
+fn slow_form(e: log.Entry) -> String {
+  if e.message == "slow" {
+    time.sleep(100)
+  }
+  e.message
+}
+
+fn test_a_full_queue_drops_and_says_so() -> ! {
+  log.setup(file().form_by(slow_form).queued(5).or_drop())
+  log.info("slow")
+  time.sleep(30)
+  for i in 0..20 {
+    log.info("{i}")
+  }
+  log.flush()
+  let s = log.stats()
+  assert_eq(s.lines + s.dropped, 21)
+  assert(s.dropped >= 14, "dropped {s.dropped}")
+  let lines = written()
+  assert_eq(lines.slice(0, 3), ["slow", "0", "1"])
+  assert(lines.contains("the queue was full: {s.dropped} lines were dropped"), lines.join("\n"))
+  // There's room again.
+  log.info("later")
+  log.flush()
+  assert_eq(written()[written().len() - 1], "later")
+}
+
+fn test_a_full_queue_waits() -> ! {
+  log.setup(file().form_by(slow_form).queued(20))
+  log.info("slow")
+  time.sleep(30)
+  for i in 0..500 {
+    log.info("{i}")
+  }
+  log.flush()
+  assert_eq(written().len(), 501)
+  assert_eq(log.stats().dropped, 0)
+}
+
+// ================================================================ the program's own forms and destinations
+
+fn test_a_form_of_its_own() -> ! {
+  log.setup(file().form_by(fn(e) => "{e.level}|{e.part}|{e.message}|{e.fields.len()}"))
+  log.part("db").with("a", 1).with("b", 2).info("hi")
+  assert_eq(written(), ["info|db|hi|2"])
+}
+
+fn breaks(e: log.Entry) -> String {
+  if e.message == "forever" {
+    time.sleep(60_000)
+  }
+  panic("a bug in the form")
+}
+
+fn test_a_form_that_fails() -> ! {
+  log.setup(file().form_by(breaks).limits(log.Limits(patience: 50)))
+  log.info("a")
+  log.info("forever")
+  assert(log.flush() or log.flush(), "it goes on")
+  assert_eq(written(), ['{"level":"info","message":"a"}', '{"level":"info","message":"forever"}'])
+}
+
+fn without_noise(e: log.Entry) -> log.Entry? {
+  if e.message == "noise" {
+    return none
+  }
+  if e.message == "bug" {
+    panic("a bug")
+  }
+  e.with("city", "Montreal").without("secret_plan")
+}
+
+fn test_lines_go_through_a_function() -> ! {
+  log.setup(file().through(without_noise))
+  log.with("secret_plan", 1).with("a", 1).warn("hi")
+  log.info("noise")
+  assert_eq(log.stats(), log.Stats(lines: 2, left_out: 1))
+  log.info("bug")
+  assert_eq(written(), ["WARN     hi  a=1 city=Montreal", "INFO     bug"])
+}
+
+fn test_a_destination_of_its_own() -> ! {
+  let got: Channel[List[log.Entry]] = channel()
+  log.setup(log.to(Kept(got)).zone("America/Montreal"))
+  log.part("db").with("a", 1).warn("hi")
+  assert(log.flush(), "it's done")
+  let e = (got.receive() ?? [])[0]
+  assert_eq("{e.level} {e.part} {e.message} {e.text("a") ?? ""}", "warn db hi 1")
+  assert(["EST", "EDT"].contains(e.time.zone_abbr()), e.time.zone_abbr())
+}
+
+fn test_a_destination_that_fails_goes_on() -> ! {
+  let got: Channel[String] = channel()
+  log.setup(log.to(Moody(got)))
+  for m in ["a", "fail", "crash", "stop", "b"] {
+    log.info(m)
+    assert(log.flush(), m)
+  }
+  assert_eq(all_of(got), ["a", "b"])
+  assert_eq(log.stats().lost, 3)
+}
+
+fn test_a_destination_that_is_slow() -> ! {
+  let got: Channel[String] = channel()
+  log.setup(log.to(Moody(got)).limits(log.Limits(waiting: 3)))
+  log.info("slow")
+  for i in 0..5 {
+    log.info("{i}")
+  }
+  assert(log.flush(), "all it took")
+  assert_eq(all_of(got), ["slow", "0", "1", "2"])
+  assert_eq(log.stats().lost, 2)
+}
+
+fn test_a_flush_does_not_wait_for_ever() {
+  let got: Channel[String] = channel()
+  log.setup(log.to(Moody(got)).limits(log.Limits(patience: 20)))
+  log.info("slow")
+  assert(not log.flush(), "it's still busy")
+}
+
+// What a destination logs itself doesn't come back to it.
+type Talks implements log.Place {
+  got: Channel[String]
+
+  fn write(self, lines: List[log.Entry]) -> ! {
+    log.err("I got {lines.len()} lines")
+    self.got.send(lines[0].message)
+  }
+}
+
+fn test_a_destination_that_logs() {
+  let got: Channel[String] = channel()
+  log.setup(log.to(Talks(got)))
+  log.info("a")
+  log.flush()
+  log.flush()
+  assert_eq(all_of(got), ["a"])
+}
+
+// ================================================================ a file that can't be written
+
+fn test_a_full_disk_does_not_stop_the_program() -> ! {
+  let dir = fs.temp_dir()
+  fs.write("{dir}/logs", "a file, where a folder should be")
+  log.setup(log.to_file("{dir}/logs/app.log").time(""))
+  log.info("lost 1")
+  log.info("lost 2")
+  assert_eq(log.stats().lost, 2)
+  fs.remove("{dir}/logs")
+  // What a disk that was full leaves.
+  fs.write("{dir}/logs/app.log", "INFO     hal") catch _ {
+    fs.make_dir("{dir}/logs")
+    fs.write("{dir}/logs/app.log", "INFO     hal")
+  }
+  log.info("back")
+  log.info("and on")
+  assert_eq(
+    fs.read("{dir}/logs/app.log"),
+    "INFO     hal\nINFO     back\nWARN     log: 2 lines were lost here: the file couldn't be written\nINFO     and on\n"
+  )
+  assert_eq(log.stats(), log.Stats(lines: 4, lost: 2))
+}
+
+// ================================================================ the writer itself
+
+// A memory limit can stop it: another one takes over, with the level that was
+// set while it ran, and with the lines that wait.
+fn test_a_writer_that_is_stopped() -> ! {
+  log.setup(file().queued(5))
+  log.level("debug")
+  match process.named(writer.id_of(writer.ticket())) {
+    some(w) -> w.stop()
+    none -> panic("the writer has no name")
+  }
+  for i in 0..40 {
+    log.debug("{i}")
+  }
+  assert(log.flush(), "the new one writes")
+  assert_eq(written().len(), 40)
+}
+
+fn test_old_writers_end() -> ! {
+  log.setup(file())
+  log.info("a")
+  let before = process.stats().processes
+  for _i in 0..20 {
+    log.setup(file().limits(log.Limits(quiet: 10)))
+    log.info("b")
+  }
+  time.sleep(300)
+  assert(process.stats().processes <= before + 4, "{before} and now {process.stats().processes}")
+}
+
+// ================================================================ the screen
+
+fn color_with(variables: Map[String, String], s: log.Setup) -> Bool! {
+  for name in ["NO_COLOR", "TERM", "FORCE_COLOR", "CLICOLOR_FORCE"] {
+    env.set(name, variables[name] ?? "")
+  }
+  writer.wants_color(s.targets[0])
+}
+
+fn test_colors_only_on_a_terminal() -> ! {
+  let s = log.to_screen()
+  assert_eq(color_with({}, s), io.errors_are_terminal())
+  assert_eq(color_with({}, log.to_output()), io.output_is_terminal())
+  assert_eq(color_with({"FORCE_COLOR": "1"}, s), true)
+  assert_eq(color_with({"CLICOLOR_FORCE": "1"}, log.to_output()), true)
+  assert_eq(color_with({"FORCE_COLOR": "0"}, s), io.errors_are_terminal())
+  assert_eq(color_with({"FORCE_COLOR": "1", "NO_COLOR": "1"}, s), false)
+  assert_eq(color_with({"FORCE_COLOR": "1", "TERM": "dumb"}, s), false)
+  assert_eq(color_with({"FORCE_COLOR": "1"}, log.to_file("a")), false)
+  assert_eq(color_with({"NO_COLOR": "1"}, s.color("always")), true)
+  assert_eq(color_with({"FORCE_COLOR": "1"}, s.color("never")), false)
+}
+
+fn test_the_screen_and_the_output() {
+  log.setup(log.to_screen().and(log.to_output()).time("HH:mm").logfmt())
+  log.info("on both")
+  assert_eq(log.stats(), log.Stats(lines: 1))
+}
+
+// ================================================================ settings with mistakes
+
+fn test_mistakes_are_told_and_the_log_goes_on() -> ! {
+  log.setup(file().max_size("big").zone("Mars/Olympus").level("lots").limits(log.Limits(patience: 0)))
+  log.info("still here")
+  time.sleep(20)
+  assert_eq(written(), ["INFO     still here"])
+  log.setup(file().limits(log.Limits(patience: 9_000_000)))
+  log.info("and here")
+  assert_eq(written().len(), 2)
+}
+
+fn test_other_secrets() -> ! {
+  log.setup(file().hide(["pin", "Postal-Code"]).with("office_pin", 1))
+  log.with("pin", 1234).with("home_postal_code", "H2X 1Y4").with("password", "shown").info("a")
+  log.with_all({"pin": 1234}).info("b")
+  log.setup(file().hide([]))
+  log.with("password", "shown").info("c")
+  assert_eq(
+    written(),
+    [
+      "INFO     a  office_pin=[hidden] pin=[hidden] home_postal_code=[hidden] password=shown",
+      "INFO     b  office_pin=[hidden] pin=[hidden]", "INFO     c  password=shown"
+    ]
+  )
+}
+
+fn test_long_lines_are_cut() -> ! {
+  log.setup(file().limits(log.Limits(longest: 10)))
+  log.with("a", "y".repeat(50)).info("x".repeat(5_000_000))
+  assert_eq(written(), ["INFO     xxxxxxxxxx... (4999990 more bytes)  a=\"yyyyyyyyyy... (40 more bytes)\""])
+}
+
+// ================================================================ the program's work
+
+fn test_run() {
+  let lines = log.captured(
+    fn() {
+      let a: ! = log.run(fn() => log.info("work"))
+      a catch _ {
+        log.info("never")
+      }
+      let b: ! = log.run(fn() -> ! {
+        return NotFound("no such order")
+      })
+      b catch e {
+        log.info("told: {e.message}")
+      }
+      let c: ! = log.run(fn() -> ! {
+        process.current().stop_with("enough")
+        time.sleep(1000)
+      })
+      c catch e {
+        log.info("told: {e.message}")
+      }
+      let d: ! = log.run(fn() -> ! {
+        panic("out of milk")
+      })
+      d catch e {
+        log.info("told: {e.message}")
+      }
+    }
+  )
+  var out: List[String] = []
+  for l in lines {
+    out.push("{l.level}: {l.message.split(" (")[0]}")
+  }
+  assert_eq(
+    out,
+    [
+      "info: work", "error: no such order", "info: told: no such order", "critical: the program was stopped: enough",
+      "info: told: the program was stopped: enough", "critical: the program crashed: out of milk", "info: told: the program crashed: out of milk"
+    ]
+  )
+}

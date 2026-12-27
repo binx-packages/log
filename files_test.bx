@@ -1,0 +1,283 @@
+/*
+  files_test.bx: files that turn with the day or the size, and what happens to
+  the old ones. The time of a line is given, so a year passes in a test.
+*/
+
+import files
+import fs
+import log
+import process
+import time
+
+let DAY = 86_400_000_000_000
+// 2026-12-27 14:30:05.123 UTC, a Sunday.
+let NS = 1_798_381_805_123_000_000
+
+fn state(s: log.Setup, zone: time.Zone?) -> files.State {
+  files.State(s.targets[0].files, zone)
+}
+
+// A line at a moment, once the old files are in order.
+fn after(before: files.State, line: String, ns: Int) -> files.State {
+  var s = before
+  s.write([line + "\n"], [ns])
+  match s.tidying {
+    some(p) -> {
+      let _ = p.wait()
+    }
+    none -> {}
+  }
+  s
+}
+
+// ================================================================ a new file
+
+fn test_lines_go_to_the_end() -> ! {
+  let dir = fs.temp_dir()
+  fs.write("{dir}/app.log", "before\n")
+  var s = state(log.to_file("{dir}/app.log"), none)
+  s.write(["a\n", "b\n"], [NS, NS + DAY])
+  s.write(["c\n"], [NS + 2 * DAY])
+  assert_eq(fs.read("{dir}/app.log"), "before\na\nb\nc\n")
+  assert_eq(fs.list(dir), ["app.log"])
+}
+
+fn test_a_missing_folder_is_made() -> ! {
+  let dir = fs.temp_dir()
+  let _ = after(state(log.to_file("{dir}/storage/logs/app.log"), none), "a", NS)
+  assert_eq(fs.read("{dir}/storage/logs/app.log"), "a\n")
+}
+
+// What logrotate does: the file has another name, and the program goes on.
+fn test_a_file_that_was_moved_away_starts_again() -> ! {
+  let dir = fs.temp_dir()
+  let s = after(state(log.to_file("{dir}/app.log"), none), "a", NS)
+  fs.rename("{dir}/app.log", "{dir}/app.log.1")
+  let _ = after(s, "b", NS)
+  assert_eq(fs.read("{dir}/app.log.1"), "a\n")
+  assert_eq(fs.read("{dir}/app.log"), "b\n")
+}
+
+fn test_a_file_each_day() -> ! {
+  let dir = fs.temp_dir()
+  var s = state(log.to_file("{dir}/app.log").daily(3), none)
+  s.write(["a\n", "b\n", "c\n"], [NS, NS + DAY / 3, NS + DAY / 2])
+  assert_eq(fs.list(dir), ["app-2026-12-27.log", "app-2026-12-28.log"])
+  assert_eq(fs.read("{dir}/app-2026-12-27.log"), "a\nb\n")
+  assert_eq(fs.read("{dir}/app-2026-12-28.log"), "c\n")
+  // A line that comes late goes on in the file there is.
+  s.write(["late\n"], [NS])
+  assert_eq(fs.read("{dir}/app-2026-12-28.log"), "c\nlate\n")
+  for day in 2..5 {
+    s = after(s, "x", NS + day * DAY)
+  }
+  assert_eq(fs.list(dir), ["app-2026-12-29.log", "app-2026-12-30.log", "app-2026-12-31.log"])
+}
+
+fn names_of(s: log.Setup, zone: time.Zone?, moments: List[Int]) -> List[String]! {
+  let dir = fs.temp_dir()
+  var one = state(s, zone)
+  for ns in moments {
+    one = after(one, "x", ns)
+  }
+  let names = fs.list(dir)
+  for n in names {
+    fs.remove("{dir}/{n}")
+  }
+  names
+}
+
+fn test_other_turns() -> ! {
+  let file = log.to_file("{fs.temp_dir()}/app")
+  let hour = DAY / 24
+  assert_eq(names_of(file.hourly(0), none, [NS, NS + hour / 3, NS + hour]), ["app-2026-12-27T14", "app-2026-12-27T15"])
+  assert_eq(names_of(file.weekly(0), none, [NS, NS + DAY, NS + 7 * DAY]), ["app-2026-12-21", "app-2026-12-28"])
+  assert_eq(names_of(file.monthly(0), none, [NS, NS + 4 * DAY, NS + 5 * DAY]), ["app-2026-12", "app-2027-01"])
+  let montreal = time.zone("America/Montreal")
+  assert_eq(names_of(file.daily(0), montreal, [NS + DAY / 2, NS + DAY / 2 + 3 * hour]), ["app-2026-12-27", "app-2026-12-28"])
+}
+
+fn test_a_new_file_when_it_is_full() -> ! {
+  let dir = fs.temp_dir()
+  var s = state(log.to_file("{dir}/app.log").max_size("10 B"), none)
+  s.write(["12345\n", "abcd\n", "xy\n", "a line longer than a whole file\n", "z\n"], [NS, NS, NS + 1_000_000, NS, NS])
+  assert_eq(
+    fs.list(dir),
+    ["app-2026-12-27T14-30-05.123.2.log", "app-2026-12-27T14-30-05.123.3.log", "app-2026-12-27T14-30-05.123.log", "app.log"]
+  )
+  assert_eq(fs.read("{dir}/app-2026-12-27T14-30-05.123.log"), "12345\n")
+  assert_eq(fs.read("{dir}/app-2026-12-27T14-30-05.123.2.log"), "abcd\nxy\n")
+  assert_eq(fs.read("{dir}/app-2026-12-27T14-30-05.123.3.log"), "a line longer than a whole file\n")
+  assert_eq(fs.read("{dir}/app.log"), "z\n")
+}
+
+// What was in it before the program started counts too.
+fn test_a_full_file_from_before() -> ! {
+  let dir = fs.temp_dir()
+  fs.write("{dir}/app.log", "123456789\n")
+  let _ = after(state(log.to_file("{dir}/app.log").max_size("10B"), none), "a", NS)
+  assert_eq(fs.read("{dir}/app.log"), "a\n")
+}
+
+fn test_a_day_and_a_size() -> ! {
+  let dir = fs.temp_dir()
+  var s = state(log.to_file("{dir}/app.log").daily(0).max_size("4 B"), none)
+  s = after(s, "one", NS)
+  s = after(s, "two", NS)
+  s = after(s, "six", NS + DAY)
+  assert_eq(fs.list(dir), ["app-2026-12-27.log", "app-2026-12-27T14-30-05.123.log", "app-2026-12-28.log"])
+  assert_eq(fs.read("{dir}/app-2026-12-27.log"), "two\n")
+}
+
+// It can't be renamed, here because somebody removed it: the lines go on.
+fn test_a_full_file_that_cannot_be_put_aside() -> ! {
+  let dir = fs.temp_dir()
+  var s = state(log.to_file("{dir}/x/app.log").max_size("4 B"), none)
+  s = after(s, "one", NS)
+  fs.remove("{dir}/x/app.log")
+  s.put_aside(NS)
+  s = after(s, "two", NS)
+  assert_eq(fs.read("{dir}/x/app.log"), "two\n")
+}
+
+// ================================================================ what goes wrong
+
+fn test_a_file_that_cannot_be_written() -> ! {
+  let dir = fs.temp_dir()
+  fs.write("{dir}/file", "not a folder")
+  var s = state(log.to_file("{dir}/file/app.log"), none)
+  s.write(["a\n", "b\n"], [NS, NS])
+  assert_eq(s.lost, 2)
+  assert(s.why.starts_with("could not"), s.why)
+  fs.remove("{dir}/file")
+  s.write(["c\n"], [NS])
+  assert_eq(s.lost, 0)
+  assert_eq(fs.read("{dir}/file/app.log"), "c\n")
+}
+
+fn test_half_a_line() -> ! {
+  let dir = fs.temp_dir()
+  assert(not files.is_torn("{dir}/missing"), "no file")
+  fs.write("{dir}/a", "")
+  assert(not files.is_torn("{dir}/a"), "an empty one")
+  fs.write("{dir}/a", "whole\n")
+  assert(not files.is_torn("{dir}/a"), "a whole line")
+  fs.write("{dir}/a", "whole\nhal")
+  assert(files.is_torn("{dir}/a"), "half a line")
+}
+
+fn test_lines_that_are_really_on_the_disk() -> ! {
+  let dir = fs.temp_dir()
+  let _ = after(state(log.to_file("{dir}/audit.log").sync(), none), "a", NS)
+  assert_eq(fs.read("{dir}/audit.log"), "a\n")
+}
+
+// ================================================================ old files
+
+// Old files of 100 bytes each, with one of somebody else's between them.
+fn folder_with(names: List[String]) -> String! {
+  let dir = fs.temp_dir()
+  for n in names {
+    fs.write("{dir}/{n}", "x".repeat(100))
+  }
+  dir
+}
+
+let NAMES = [
+  "app-2026-11.log", "app-2026-12-24.log", "app-2026-12-24T10-00-00.000.log", "app-2026-12-24T09-00-00.000.log.gz",
+  "app-2026-12-25.log", "app-2026-12-26.log", "app-2026-12-27.log", "app-backup.log", "app-2026.log", "app.log",
+  "app-.log", "app-2026-12-27x.log", "other-2020-01-01.log", "app-2020-01-01.txt", "app-2026-12-24T10-00-00.000.zz.log"
+]
+
+fn test_only_its_own_files_are_old() -> ! {
+  let dir = folder_with(NAMES)
+  let f = log.to_file("{dir}/app.log").targets[0].files
+  var names: List[String] = []
+  for old in files.old_files(f, "{dir}/app-2026-12-27.log") {
+    names.push(old.path.slice(dir.len() + 1, old.path.len()))
+    assert_eq(old.size, 100)
+  }
+  assert_eq(
+    names,
+    [
+      "app-2026-11.log", "app-2026-12-24T09-00-00.000.log.gz", "app-2026-12-24T10-00-00.000.log", "app-2026-12-24.log",
+      "app-2026-12-25.log", "app-2026-12-26.log"
+    ]
+  )
+}
+
+// How many of the old files stay with these settings.
+fn left_with(change: fn(log.Setup) -> log.Setup) -> Int! {
+  let dir = folder_with(NAMES)
+  let f = change(log.to_file("{dir}/app.log")).targets[0].files
+  let current = "{dir}/app-2026-12-27.log"
+  files.tidy_up(f, current, time.Time(NS, 0, none))
+  let left = files.old_files(f, current).len()
+  assert(fs.exists(current), "the one being written is never removed")
+  assert(fs.exists("{dir}/app-backup.log"), "nor are the others")
+  left
+}
+
+// One dash can't be both the end of the name and the start of the ending.
+fn test_a_name_with_dashes() -> ! {
+  let dir = folder_with(["x.y-", "x.y-2026-12-27.y-"])
+  assert_eq(files.old_files(log.to_file("{dir}/x.y.y-").targets[0].files, "").len(), 1)
+}
+
+fn test_what_is_kept() -> ! {
+  assert_eq(left_with(fn(s) => s), 6)
+  assert_eq(left_with(fn(s) => s.keep(3)), 2)
+  assert_eq(left_with(fn(s) => s.keep(1)), 0)
+  assert_eq(left_with(fn(s) => s.keep_days(2)), 2)
+  assert_eq(left_with(fn(s) => s.keep_days(3)), 5)
+  assert_eq(left_with(fn(s) => s.keep_size("450 B")), 3)
+  assert_eq(left_with(fn(s) => s.keep(5).keep_days(100).keep_size("1 GB")), 4)
+}
+
+fn test_old_files_are_packed() -> ! {
+  let dir = fs.temp_dir()
+  var s = state(log.to_file("{dir}/app.log").daily(3).compress(), none)
+  let long = "0123456789".repeat(250_000)
+  s = after(s, long, NS)
+  s = after(s, "b", NS + DAY)
+  assert_eq(fs.list(dir), ["app-2026-12-27.log.gz", "app-2026-12-28.log"])
+  // In pieces of a megabyte, and it reads back whole.
+  assert_eq(fs.read("{dir}/app-2026-12-27.log.gz"), long + "\n")
+  assert(fs.size("{dir}/app-2026-12-27.log.gz") < 100_000, "it's smaller")
+}
+
+// Two files put aside in the same moment have two names, packed or not.
+fn test_a_packed_name_is_taken_too() -> ! {
+  let dir = fs.temp_dir()
+  var s = state(log.to_file("{dir}/app.log").max_size("4 B").compress(), none)
+  for line in ["one", "two", "six"] {
+    s = after(s, line, NS)
+  }
+  assert_eq(
+    fs.list(dir),
+    ["app-2026-12-27T14-30-05.123.2.log.gz", "app-2026-12-27T14-30-05.123.log.gz", "app.log"]
+  )
+}
+
+fn test_a_folder_that_cannot_be_tidied() {
+  let f = log.to_file("/no/such/folder/app.log").keep(2).targets[0].files
+  let p = spawn files.tidy_after(none, f, "/no/such/folder/app.log")
+  assert_eq(p.wait(), process.Finished)
+}
+
+// ================================================================ names
+
+fn test_names_of_files() {
+  assert_eq(files.named("storage/app.log", "2026-12"), "storage/app-2026-12.log")
+  assert_eq(files.named("app", "2026-12"), "app-2026-12")
+  assert_eq(files.named("a.b/app", "2026-12"), "a.b/app-2026-12")
+  assert_eq(files.named("a.b/.hidden", "2026-12"), "a.b/.hidden-2026-12")
+  assert_eq(files.folder_of("storage/logs/app.log"), "storage/logs")
+  assert_eq(files.folder_of("app.log"), "")
+}
+
+fn test_a_file_without_a_folder() -> ! {
+  let f = log.to_file("README.md").targets[0].files
+  assert_eq(files.old_files(f, "README.md").len(), 0)
+  assert_eq(files.old_files(log.to_file("/log-of-nobody.log").targets[0].files, "").len(), 0)
+}

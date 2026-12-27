@@ -1,0 +1,55 @@
+/*
+  levels_test.bx: levels by name, and which lines a text like
+  "info,db=debug" wants.
+*/
+
+import levels
+
+fn test_levels_by_name() {
+  assert_eq(levels.number("info") ?? 0, levels.INFO)
+  assert_eq(levels.number(" WARNING ") ?? 0, levels.WARN)
+  assert_eq(levels.number("fatal") ?? 0, levels.CRITICAL)
+  assert_eq(levels.number("loud") ?? 0, 0)
+  assert_eq(levels.number_or("loud", levels.NOTICE), levels.NOTICE)
+}
+
+fn test_a_level_for_everything() {
+  let f = levels.read("warn")
+  assert_eq(f, levels.Filter(base: levels.WARN))
+  assert(f.wants("", levels.WARN, "slow"), "warn")
+  assert(not f.wants("", levels.NOTICE, "slow"), "notice")
+  assert(not f.wants("db", levels.NOTICE, "slow"), "a part has the same level")
+}
+
+fn test_levels_of_parts() {
+  let f = levels.read("info, db=debug, db.pool=off, http=error")
+  assert_eq(f.level_for("mail"), levels.INFO)
+  assert_eq(f.level_for("db"), levels.DEBUG)
+  assert_eq(f.level_for("db.query"), levels.DEBUG)
+  assert_eq(f.level_for("db.pool"), levels.OFF)
+  assert_eq(f.level_for("db.pool.one"), levels.OFF)
+  assert_eq(f.level_for("dbx"), levels.INFO)
+  assert(f.wants("http", levels.ERROR, ""), "http from error on")
+  assert(not f.wants("http", levels.WARN, ""), "and nothing below")
+}
+
+fn test_a_text_the_message_must_have() {
+  let f = levels.read("debug/order")
+  assert(f.wants("", levels.DEBUG, "the order 1437"), "has it")
+  assert(not f.wants("", levels.CRITICAL, "the customer"), "hasn't")
+}
+
+fn test_what_cannot_be_read_is_left_out() {
+  assert_eq(levels.read("inof,db=lots,,mail=warn"), levels.Filter(rules: [levels.Rule("mail", levels.WARN)]))
+}
+
+// Whatever one of them wants, all together want; and nothing else.
+fn test_together() {
+  let filters = [levels.read("warn,db=debug,db.pool=off"), levels.read("error,db.pool=info,mail=notice")]
+  let all = levels.together(filters)
+  for part in ["", "db", "db.pool", "db.pool.x", "db.other", "mail", "mail.in", "http"] {
+    let a = filters[0].level_for(part)
+    let b = filters[1].level_for(part)
+    assert_eq("{part}: {all.level_for(part)}", "{part}: {a < b ? a : b}")
+  }
+}

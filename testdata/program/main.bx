@@ -1,0 +1,59 @@
+/*
+  A program that logs and ends in one of many ways, for programs_test.bx:
+
+    program <way to end> <lines> <processes> <file, or - for the screen> <wait|queue|drop>
+
+  Each process writes its lines, numbered, with a value long enough that a
+  line written in two pieces would show.
+*/
+
+import log
+import os
+import time
+
+fn write_lines(who: Int, n: Int, done: Channel[Bool]) {
+  let filler = "{who % 10}".repeat(500)
+  for i in 0..n {
+    log.with("who", who).with("i", i).with("filler", filler).info("line")
+  }
+  done.send(true)
+}
+
+fn main() -> ! {
+  let args = os.args()
+  let n = args[1].to_int() ?? 0
+  let processes = args[2].to_int() ?? 1
+  let place = args[3] == "-" ? log.to_screen() : log.to_file(args[3])
+  let s = place.json()
+  let way = args[4]
+  log.setup(way == "wait" ? s : way == "queue" ? s.queued(500) : s.queued(500).or_drop())
+  if args[0] == "run" or args[0] == "run-fails" or args[0] == "run-panics" {
+    return log.run(fn() => work(args[0], n, processes))
+  }
+  work(args[0], n, processes)
+}
+
+fn work(end: String, n: Int, processes: Int) -> ! {
+  let done: Channel[Bool] = channel()
+  for who in 0..processes {
+    spawn write_lines(who, n, done)
+  }
+  for _i in 0..processes {
+    let _ = done.receive()
+  }
+  match end {
+    "fails" -> return error("no more coffee")
+    "run-fails" -> return error("no more coffee")
+    "panics" -> panic("out of milk")
+    "run-panics" -> panic("out of milk")
+    "exits" -> os.exit(3)
+    "fatal" -> log.fatal("out of beans")
+    "killed" -> time.sleep(60_000)
+    "dropped" -> {
+      let s = log.stats()
+      print("{s.lines} {s.dropped}")
+      let _ = log.flush()
+    }
+    _ -> {}
+  }
+}
