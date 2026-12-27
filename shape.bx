@@ -165,6 +165,27 @@ fn is_odd(name: String, value: String) -> Bool {
   n >= shortest and is_secret(name, SECRETS)
 }
 
+// The same question for many values at once: any name that ends like a secret's
+// or one of the line's own, and any value with more inside.
+fn is_odd_body(body: String) -> Bool {
+  for i in 3..body.len() {
+    let b = body.byte(i)
+    if b == 123 or b == 91 {
+      return true
+    }
+    if b == 58 and body.byte(i - 1) == 34 {
+      var from = i - 2
+      while from > 0 and body.byte(from) != 34 {
+        from--
+      }
+      if is_odd(body.slice(from + 1, i - 1), "0") {
+        return true
+      }
+    }
+  }
+  false
+}
+
 // The values, with [hidden] for the secret ones, also inside other values.
 fn hidden(body: String, words: List[String]) -> String {
   var out = ""
@@ -284,7 +305,13 @@ fn shortened_values(body: String, most: Int) -> String {
 
 // ================================================================ the time
 
-let ISO = "iso"
+// How a destination writes the time: as asked, or as goes with its form.
+fn time_of(t: log.Target) -> String {
+  t.time ?? match t.form {
+    People -> "YYYY-MM-DD HH:mm:ss.SSS"
+    _ -> "iso"
+  }
+}
 
 // The moment `ns`, seen from a zone; none is UTC.
 fn moment(ns: Int, zone: time.Zone?) -> time.Time {
@@ -296,16 +323,17 @@ fn moment(ns: Int, zone: time.Zone?) -> time.Time {
 }
 
 /*
-  Writes the time of a line. Lines come many to a second, and only the first
-  of each works out the date.
+  Writes the time of a line. Lines come many to a second, and only the first of
+  each second works out the date; of each millisecond, the text.
 */
 type Clock {
   layout: String
   zone: time.Zone?
   // The layout up to the seconds, and whether milliseconds follow.
-  whole: String = ""
+  whole: String
   with_ms: Bool = false
   second: Int = -1
+  ms: Int = -1
   start: String = ""
   end: String = ""
   now: String = ""
@@ -315,7 +343,10 @@ type Clock {
       "unix" -> self.now = "{ns / 1_000_000_000}"
       "unix_ms" -> self.now = "{ns / 1_000_000}"
       "unix_ns" -> self.now = "{ns}"
-      _ -> self.write_date(ns)
+      _ -> if ns / 1_000_000 != self.ms or self.whole == "" {
+        self.ms = ns / 1_000_000
+        self.write_date(ns)
+      }
     }
   }
 
@@ -325,7 +356,7 @@ type Clock {
       let t = moment(ns, self.zone)
       self.second = second
       self.start = t.format(self.whole == "" ? self.layout : self.whole)
-      if self.layout == ISO {
+      if self.layout == "iso" {
         let away = t.format("Z")
         self.end = away == "+00:00" ? "Z" : away
       }
@@ -346,7 +377,7 @@ type Clock {
 }
 
 fn clock(layout: String, zone: time.Zone?) -> Clock {
-  if layout == ISO {
+  if layout == "iso" {
     return Clock(layout, zone, "YYYY-MM-DD[T]HH:mm:ss", true)
   }
   if layout.ends_with(".SSS") and not layout.slice(0, layout.len() - 4).contains("S") {
@@ -364,16 +395,17 @@ fn clock(layout: String, zone: time.Zone?) -> Clock {
 type Look {
   form: Form
   names: Map[String, String]
+  // The levels, as this destination calls them.
+  labels: List[String]
+  colors: Bool
+  palette: Map[String, String]
+  // Do the values' names need a look? Yes when the line's own were changed.
+  renamed: Bool
   // Pieces of a JSON line: what's before the time, and between the time and
   // the message, by level.
   open: String = ""
   middle: List[String] = []
   part_name: String = ""
-  // Do the values' names need a look? Yes when the line's own were changed.
-  renamed: Bool = false
-  labels: List[String] = []
-  colors: Bool = false
-  palette: Map[String, String] = {}
 }
 
 let OWN = ["timestamp", "level", "message", "part"]
@@ -383,7 +415,7 @@ fn look(t: Target, colors: Bool, number_time: Bool) -> Look {
   for name in levels.NAMES {
     labels.push(t.level_names[name] ?? (is_people(t.form) ? name.upper().pad_right(8, " ") : name))
   }
-  var l = Look(form: t.form, names: t.names, labels: labels, colors: colors, palette: t.palette)
+  var l = Look(t.form, t.names, labels, colors, t.palette, t.names.len() > 0)
   let time_name = named(t.names, "timestamp")
   let level_name = named(t.names, "level")
   let quote = number_time ? "" : "\""
@@ -396,7 +428,6 @@ fn look(t: Target, colors: Bool, number_time: Bool) -> Look {
     l.middle.push("{middle}{json.encode(named(t.names, "message"))}:")
   }
   l.part_name = named(t.names, "part")
-  l.renamed = t.names.len() > 0
   l
 }
 

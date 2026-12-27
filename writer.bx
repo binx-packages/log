@@ -5,8 +5,9 @@
   to wait, and where the writer listens. A process gets it from the one that
   started it, so a line that isn't wanted costs a look at one letter of it.
 
-    ticket: 2 1 5 w 000000012345 005000|db=1,http=7
-            | | | | |            |      the levels of parts
+    ticket: 2 1 5 w 000000012345 005000 0 |db=1,http=7
+            | | | | |            |      |  the levels of parts
+            | | | | |            |      1: the level never changes
             | | | | |            how long a line may wait, in ms
             | | | | the name of the writer's channels
             | | | w: wait for room in the queue, d: drop the line
@@ -35,11 +36,13 @@ let SHARED = "log.shared"
 let FAKING = "log.faking"
 
 // The ticket of the log's own processes: no line is wanted.
-let NOWHERE = "777w000000000000000001"
+let NOWHERE = "777w0000000000000000010"
 
 let ID_AT = 4
 let ID_END = 16
 let PATIENCE_END = 22
+let FIXED_AT = 22
+let END = 23
 
 // A line on its way to the writer.
 type Said {
@@ -51,6 +54,8 @@ type Said {
   odd: Bool
   often: Int
   counted_as: String
+  // Does it hold a place in the queue?
+  counted: Bool
   written: Channel[Bool]?
 }
 
@@ -70,44 +75,65 @@ enum Sent {
 
 // ================================================================ a line, from any process
 
-fn put(l: log.Line, level: Int, message: String) {
-  let t = ticket()
-  if level + 48 < t.byte(l.from == "" ? 0 : 1) or not is_open(t, l.from, level) {
+/*
+  Takes the pieces of a log.Line, and not the line: most calls have none, and a
+  line that isn't wanted must cost next to nothing.
+*/
+fn put(from: String, body: String, odd: Bool, often: Int, counted_as: String, level: Int, message: String) {
+  var t = process.get(TICKET) ?? ""
+  if t != "" and t.byte(FIXED_AT) == 49 and not is_open(t, from, level) {
     return
   }
-  var body = l.body
-  var odd = l.odd
+  t = fresh(t)
+  if not is_open(t, from, level) {
+    return
+  }
+  var all = body
+  var strange = odd
   match process.get(SHARED) {
     some(kept) -> {
-      body = body + kept.slice(1, kept.len())
-      odd = odd or kept.byte(0) == 49
+      all = body + kept.slice(1, kept.len())
+      strange = odd or kept.byte(0) == 49
     }
     none -> {}
   }
-  let inbox: Channel[Sent] = channel_named(t.slice(ID_AT, ID_END))
+  let inbox: Channel[Sent] = channel_named(id_of(t))
   let ns = time.now().ns
   if level + 48 >= t.byte(2) {
     let written: Channel[Bool] = channel(1)
-    inbox.send(One(Said(ns, level, l.from, message, body, odd, l.often, l.counted_as, written)))
+    inbox.send(One(Said(ns, level, from, message, all, strange, often, counted_as, false, written)))
     let _ = written.receive_within(patience(t))
-  } else if has_room(t) {
-    inbox.send(One(Said(ns, level, l.from, message, body, odd, l.often, l.counted_as, none)))
+    return
+  }
+  let counted = t.byte(3) == 100 or ns & ONE_IN_16 == 0
+  if not counted or has_room(t) {
+    inbox.send(One(Said(ns, level, from, message, all, strange, often, counted_as, counted, none)))
   }
 }
 
+/*
+  Taking a place in the queue costs as much as sending the line. When lines wait
+  for room (and aren't dropped), one line in 16 takes a place for them all: one
+  whose time has these bits at 0. So the queue is as long as asked for, more or
+  less.
+*/
+let ONE_IN_16 = 0x3C0
+
 fn is_wanted(part: String, level: Int) -> Bool {
-  let t = ticket()
-  level + 48 >= t.byte(part == "" ? 0 : 1) and is_open(t, part, level)
+  is_open(ticket(), part, level)
 }
 
 // Does `part` want this level? The rules at the end of the ticket know.
 private fn is_open(t: String, part: String, level: Int) -> Bool {
-  if part == "" or t.len() == PATIENCE_END {
+  if level + 48 < t.byte(part == "" ? 0 : 1) {
+    return false
+  }
+  if part == "" or t.len() == END {
     return level < levels.OFF
   }
   var least = t.byte(0) - 48
   var longest = 0
-  for rule in t.slice(PATIENCE_END + 1, t.len()).split(",") {
+  for rule in t.slice(END + 1, t.len()).split(",") {
     let name = rule.slice(0, rule.len() - 2)
     if name.len() > longest and levels.is_in(part, name) {
       longest = name.len()
@@ -117,14 +143,16 @@ private fn is_open(t: String, part: String, level: Int) -> Bool {
   level >= least and level < levels.OFF
 }
 
+fn id_of(t: String) -> String {
+  t.slice(ID_AT, ID_END)
+}
+
 private fn patience(t: String) -> Int {
   t.slice(ID_END, PATIENCE_END).to_int() ?? 0
 }
 
-/*
-  Takes a place in the queue. There are as many tokens as places: the writer
-  gives one back for each line it has written.
-*/
+// Takes a place in the queue: a token, that the writer gives back once the line
+// is written.
 private fn has_room(t: String) -> Bool {
   let tokens: Channel[Bool] = channel_named(tokens_of(t))
   if t.byte(3) == 119 {
@@ -155,11 +183,13 @@ private fn drops_of(t: String) -> String {
 // ================================================================ tickets
 
 fn ticket() -> String {
-  match process.get(TICKET) {
-    some(t) -> match process.named(t) {
-      some(_) -> t
-      none -> renewed()
-    }
+  fresh(process.get(TICKET) ?? "")
+}
+
+// The same ticket while the program's is still that one, else the program's.
+private fn fresh(t: String) -> String {
+  match process.named(t) {
+    some(_) -> t
     none -> renewed()
   }
 }
@@ -195,19 +225,19 @@ private fn take_current() -> Current {
   match process.named("log.anchor") {
     some(_) -> {}
     none -> {
-      let a = spawn anchor()
-      if process.register(a, "log.anchor") {
-        let _ = process.register(a, NOWHERE)
-        cell.send("")
-      } else {
-        a.stop()
-      }
+      spawn anchor()
     }
   }
   Current(cell.receive() ?? "")
 }
 
+// When two start at once, the second finds the name taken, and ends.
 private fn anchor() {
+  if not process.register(process.current(), "log.anchor") {
+    return
+  }
+  let _ = process.register(process.current(), NOWHERE)
+  Current("").put_back("")
   let never: Channel[Bool] = channel(1)
   let _ = never.receive()
 }
@@ -219,7 +249,9 @@ fn replace(s: log.Setup) {
   let cell = take_current()
   let t = start(s)
   if cell.ticket != "" {
+    // The lines so far go where they were sent.
     process.unregister(cell.ticket)
+    let _ = ask_flush(cell.ticket)
     inbox_of(cell.ticket).send(Retire)
   }
   cell.put_back(t)
@@ -227,8 +259,12 @@ fn replace(s: log.Setup) {
 }
 
 fn change_level(wanted: String) {
-  let _ = ticket()
+  let t = ticket()
   if is_faking() {
+    return
+  }
+  if t.byte(FIXED_AT) == 49 {
+    levels.say("the level stays as it is: the setup has a level that never changes")
     return
   }
   let cell = take_current()
@@ -251,7 +287,7 @@ fn change_level(wanted: String) {
 }
 
 private fn inbox_of(t: String) -> Channel[Sent] {
-  let inbox: Channel[Sent] = channel_named(t.slice(ID_AT, ID_END))
+  let inbox: Channel[Sent] = channel_named(id_of(t))
   inbox
 }
 
@@ -293,7 +329,7 @@ private fn start(s: log.Setup) -> String {
   let id = "{math.random_int(0, 999_999_999_999)}".pad_left(12, "0")
   if s.queue > 0 {
     let tokens: Channel[Bool] = channel_named((s.drops ? "d" : "w") + id)
-    for _i in 0..s.queue {
+    for _i in 0..(s.drops ? s.queue : s.queue / 16 + 1) {
       tokens.send(true)
     }
   }
@@ -324,7 +360,7 @@ private fn ticket_of(s: log.Setup, id: String, filters: List[levels.Filter]) -> 
   let waits = s.queue > 0 ? s.waits : levels.DEBUG
   let ms = s.numbers.patience < 1 ? 1 : s.numbers.patience > 999_999 ? 999_999 : s.numbers.patience
   let end = rules.len() == 0 ? "" : "|" + rules.join(",")
-  "{all.base}{any}{waits}{s.drops ? "d" : "w"}{id}{"{ms}".pad_left(6, "0")}{end}"
+  "{all.base}{any}{waits}{s.drops ? "d" : "w"}{id}{"{ms}".pad_left(6, "0")}{s.never_changes ? 1 : 0}{end}"
 }
 
 /*
@@ -466,7 +502,10 @@ type Writer {
   private var fn take_line(self, line: Said) {
     match line.written {
       some(w) -> self.answers.push(w)
-      none -> self.in_queue++
+      none -> {}
+    }
+    if line.counted {
+      self.in_queue++
     }
     self.stats.lines++
     self.skipped = 0
@@ -547,7 +586,11 @@ type Writer {
     }
     if self.batch.len() > 0 {
       match self.setup.change {
-        some(change) -> self.batch = changed(self.batch, change, self.zone, self.setup.numbers.patience)
+        some(change) -> {
+          let before = self.batch.len()
+          self.batch = changed(self.batch, change, self.zone, self.setup.numbers.patience)
+          self.stats.left_out += before - self.batch.len()
+        }
         none -> {}
       }
       for i in 0..self.places.len() {
@@ -763,13 +806,20 @@ private fn all_made(make: fn(log.Entry) -> String, entries: List[log.Entry]) -> 
 // The line as every destination may show it: nothing too long, nothing secret,
 // and the values that are on every line of the program.
 private fn prepared(line: Said, s: log.Setup, skipped: Int) -> Said {
+  let longest = s.numbers.longest
+  let short = line.message.len() <= longest and line.body.len() <= longest
+  // `Line.with` only knows the package's own list of secrets.
+  let own_secrets = s.own_secrets and line.body != ""
+  if short and not line.odd and not own_secrets and skipped == 0 and s.fixed.body == "" {
+    return line
+  }
   var l = line
   if skipped > 0 {
     l.body = shape.added(l.body, "skipped", "{skipped}")
   }
-  l.message = shape.shortened(l.message, s.numbers.longest)
-  l.body = shape.shortened_values(l.body, s.numbers.longest)
-  if l.odd {
+  l.message = shape.shortened(l.message, longest)
+  l.body = shape.shortened_values(l.body, longest)
+  if l.odd or own_secrets {
     l.body = shape.hidden(l.body, s.secrets)
   }
   if s.fixed.body != "" {
@@ -781,7 +831,7 @@ private fn prepared(line: Said, s: log.Setup, skipped: Int) -> Said {
 
 // A line of the log itself.
 private fn note(message: String) -> Said {
-  Said(time.now().ns, levels.WARN, "log", message, "", false, 0, "", none)
+  Said(time.now().ns, levels.WARN, "log", message, "", false, 0, "", false, none)
 }
 
 fn entry_of(l: Said, zone: time.Zone?) -> log.Entry {
@@ -790,7 +840,7 @@ fn entry_of(l: Said, zone: time.Zone?) -> log.Entry {
 
 private fn said_of(e: log.Entry) -> Said {
   let level = levels.number(e.level) ?? levels.INFO
-  Said(e.time.ns, level, e.part, e.message, shape.body_of(e.fields), true, 0, "", none)
+  Said(e.time.ns, level, e.part, e.message, shape.body_of(e.fields), true, 0, "", false, none)
 }
 
 // The lines after the program's own function (Setup.through); as they were when
@@ -869,10 +919,11 @@ private fn hand(place: log.Place, lines: List[log.Entry], failed: Channel[String
 // ================================================================ the writer's process
 
 private fn write_all(s: log.Setup, id: String) {
+  let _ = process.register(process.current(), id)
   let inbox: Channel[Sent] = channel_named(id)
   var w = opened(s, id, inbox)
   while true {
-    let first = w.retired and not w.is_busy() ? inbox.receive_within(QUIET).value() : inbox.receive()
+    let first = w.retired and not w.is_busy() ? inbox.receive_within(s.numbers.quiet).value() : inbox.receive()
     match first {
       some(sent) -> w.take(sent)
       none -> return
@@ -888,9 +939,6 @@ private fn write_all(s: log.Setup, id: String) {
     w.finish()
   }
 }
-
-// How long a writer that was replaced waits for lines still on their way (ms).
-let QUIET = 10_000
 
 private fn opened(s: log.Setup, id: String, inbox: Channel[Sent]) -> Writer {
   var zone: time.Zone? = none
@@ -918,10 +966,11 @@ private fn opened(s: log.Setup, id: String, inbox: Channel[Sent]) -> Writer {
 
 private fn open(target: log.Target, filter: levels.Filter, zone: time.Zone?) -> Open {
   var t = target
-  if t.time == "" {
+  let layout = shape.time_of(t)
+  if layout == "" {
     t.names["timestamp"] = ""
   }
-  let clock = shape.clock(t.time, zone)
+  let clock = shape.clock(layout, zone)
   let look = shape.look(t, wants_color(t), clock.is_number())
   Open(t, filter, false, look, clock, files.State(t.files, zone))
 }
@@ -931,7 +980,7 @@ private fn open(target: log.Target, filter: levels.Filter, zone: time.Zone?) -> 
   always with FORCE_COLOR or CLICOLOR_FORCE, else on a terminal. Never in a
   file, unless asked with "always".
 */
-private fn wants_color(t: log.Target) -> Bool {
+fn wants_color(t: log.Target) -> Bool {
   if t.color != "auto" {
     return t.color == "always"
   }
@@ -1007,5 +1056,5 @@ fn as_text(e: log.Entry) -> String {
 }
 
 fn as_json(e: log.Entry) -> String {
-  one_text(e, log.Target(to: log.Screen, form: log.JsonLines, time: shape.ISO))
+  one_text(e, log.Target(to: log.Screen, form: log.JsonLines))
 }

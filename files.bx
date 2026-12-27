@@ -90,7 +90,7 @@ type State {
   }
 
   // The file is full: it gets the time in its name, and a new one starts.
-  private var fn put_aside(self, ns: Int) {
+  var fn put_aside(self, ns: Int) {
     let stamp = shape.moment(ns, self.zone).format("YYYY-MM-DD[T]HH-mm-ss.SSS")
     var name = named(self.files.path, stamp)
     var n = 2
@@ -145,12 +145,9 @@ private fn last_byte(path: String) -> Int! {
   }
   let f = fs.open_raw(path)
   f.seek(size - 1)
-  let last: Bytes? = f.read_block(1)
+  let last = f.read_block(1) ?? "\n".to_bytes()
   f.close()
-  match last {
-    some(b) -> b.byte(0)
-    none -> 10
-  }
+  last.byte(0)
 }
 
 // ================================================================ names

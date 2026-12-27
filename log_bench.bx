@@ -1,0 +1,40 @@
+/*
+  log_bench.bx: what the steps of a line cost the process that logs: `binx bench`.
+*/
+
+import log
+
+fn text(value: Json) -> Int {
+  value.len()
+}
+
+fn bench_an_int_as_json() -> Int {
+  text(1437)
+}
+
+fn bench_a_text_as_json() -> Int {
+  text("Laval")
+}
+
+fn bench_one_value() -> Int {
+  log.with("city", "Laval").body.len()
+}
+
+fn bench_five_values() -> Int {
+  log
+    .with("order", 1437)
+    .with("city", "Laval")
+    .with("items", 3)
+    .with("paid", true)
+    .with("customer", "cust_81")
+    .body
+    .len()
+}
+
+fn bench_a_line_below_the_level() {
+  log.debug("order placed")
+}
+
+fn bench_asking_whether_it_is_wanted() -> Int {
+  log.enabled("debug") ? 1 : 0
+}

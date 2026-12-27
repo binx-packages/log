@@ -28,28 +28,28 @@ import writer
 // ================================================================ writing a line
 
 fn debug(message: String) {
-  writer.put(Line(), levels.DEBUG, message)
+  writer.put("", "", false, 0, "", levels.DEBUG, message)
 }
 
 fn info(message: String) {
-  writer.put(Line(), levels.INFO, message)
+  writer.put("", "", false, 0, "", levels.INFO, message)
 }
 
 fn notice(message: String) {
-  writer.put(Line(), levels.NOTICE, message)
+  writer.put("", "", false, 0, "", levels.NOTICE, message)
 }
 
 fn warn(message: String) {
-  writer.put(Line(), levels.WARN, message)
+  writer.put("", "", false, 0, "", levels.WARN, message)
 }
 
 // An error. (`error` alone is a word of BinX, so a package can't have it.)
 fn err(message: String) {
-  writer.put(Line(), levels.ERROR, message)
+  writer.put("", "", false, 0, "", levels.ERROR, message)
 }
 
 fn critical(message: String) {
-  writer.put(Line(), levels.CRITICAL, message)
+  writer.put("", "", false, 0, "", levels.CRITICAL, message)
 }
 
 // A line at a level that comes as text: log.at("warn", "slow").
@@ -106,8 +106,9 @@ type Line {
       return self.with("value", values)
     }
     var l = self
-    l.body = self.body + shape.inside_of(values)
-    l.odd = true
+    let all = shape.inside_of(values)
+    l.body = self.body + all
+    l.odd = self.odd or shape.is_odd_body(all)
     l
   }
 
@@ -148,37 +149,41 @@ type Line {
     l
   }
 
+  private fn put(self, level: Int, message: String) {
+    writer.put(self.from, self.body, self.odd, self.often, self.counted_as, level, message)
+  }
+
   fn debug(self, message: String) {
-    writer.put(self, levels.DEBUG, message)
+    self.put(levels.DEBUG, message)
   }
 
   fn info(self, message: String) {
-    writer.put(self, levels.INFO, message)
+    self.put(levels.INFO, message)
   }
 
   fn notice(self, message: String) {
-    writer.put(self, levels.NOTICE, message)
+    self.put(levels.NOTICE, message)
   }
 
   fn warn(self, message: String) {
-    writer.put(self, levels.WARN, message)
+    self.put(levels.WARN, message)
   }
 
   fn error(self, message: String) {
-    writer.put(self, levels.ERROR, message)
+    self.put(levels.ERROR, message)
   }
 
   // The same as `error`, by the name log.err has.
   fn err(self, message: String) {
-    writer.put(self, levels.ERROR, message)
+    self.put(levels.ERROR, message)
   }
 
   fn critical(self, message: String) {
-    writer.put(self, levels.CRITICAL, message)
+    self.put(levels.CRITICAL, message)
   }
 
   fn at(self, level: String, message: String) {
-    writer.put(self, levels.number_or(level, levels.INFO), message)
+    self.put(levels.number_or(level, levels.INFO), message)
   }
 
   fn failure(self, e: Error) {
@@ -192,12 +197,18 @@ type Line {
   fn fatal(self, message: String) {
     self.critical(message)
     flush()
-    os.exit(1)
+    let leave = writer.is_faking() ? stop_the_test : os.exit
+    leave(1)
   }
 
   fn enabled(self, level: String) -> Bool {
     writer.is_wanted(self.from, levels.number_or(level, levels.INFO))
   }
+}
+
+// With a log in memory, `fatal` is a panic: the test goes on.
+private fn stop_the_test(code: Int) {
+  panic("log.fatal ended the program, with exit code {code}")
 }
 
 fn with(name: String, value: Json) -> Line {
@@ -449,7 +460,8 @@ type Target {
   wanted: String = ""
   below: Int = 7
   form: Form = People
-  time: String = "YYYY-MM-DD HH:mm:ss.SSS"
+  // none: what goes with the form.
+  time: String? = none
   color: String = "auto"
   palette: Map[String, String] = {}
   names: Map[String, String] = {}
@@ -469,6 +481,9 @@ type Limits {
   remembered: Int = 10_000
   // How many lines may wait for a destination of your own.
   waiting: Int = 10_000
+  // After another setup, how long the old one still takes the lines that were
+  // on their way, in ms.
+  quiet: Int = 10_000
 }
 
 /*
@@ -485,7 +500,9 @@ type Setup {
   targets: List[Target]
   zone_name: String = "UTC"
   fixed: Line = Line()
+  never_changes: Bool = false
   secrets: List[String] = shape.SECRETS
+  own_secrets: Bool = false
   queue: Int = 0
   drops: Bool = false
   waits: Int = 1
@@ -547,6 +564,14 @@ type Setup {
     self.level(writer.variable(name) ?? other)
   }
 
+  // The level is this one until the program ends: a line that isn't wanted then
+  // costs half, and log.level does nothing.
+  fn fixed_level(self) -> Setup {
+    var s = self
+    s.never_changes = true
+    s
+  }
+
   // Only the lines less serious than this: .below("warn").
   fn below(self, level: String) -> Setup {
     self.each(
@@ -584,12 +609,11 @@ type Setup {
 
   // ------------------------------------------------------------ what they look like
 
-  private fn form(self, form: Form, time: String) -> Setup {
+  private fn form(self, form: Form) -> Setup {
     self.each(
       fn(t: Target) -> Target {
         var n = t
         n.form = form
-        n.time = time
         n
       }
     )
@@ -597,17 +621,17 @@ type Setup {
 
   // One JSON object a line, for the programs that read logs.
   fn json(self) -> Setup {
-    self.form(JsonLines, shape.ISO)
+    self.form(JsonLines)
   }
 
   // name=value words, as Go's logfmt.
   fn logfmt(self) -> Setup {
-    self.form(Logfmt, shape.ISO)
+    self.form(Logfmt)
   }
 
   // A form of your own. The line break at the end is added.
   fn form_by(self, make: fn(Entry) -> String) -> Setup {
-    self.form(Yours(make), shape.ISO)
+    self.form(Yours(make))
   }
 
   // How the time is written: a layout like "HH:mm:ss", "iso", "unix",
@@ -682,11 +706,12 @@ type Setup {
     s
   }
 
-  // The names whose values are hidden, instead of log.SECRETS: the ends of
-  // them, like "password". An empty list hides nothing.
+  // The names whose values are hidden, instead of those the package knows: the
+  // ends of them, like "password". An empty list hides nothing.
   fn hide(self, names: List[String]) -> Setup {
     var s = self
     s.secrets = []
+    s.own_secrets = true
     for n in names {
       s.secrets.push(shape.bare_name(n))
     }
@@ -862,7 +887,7 @@ fn to_file(path: String) -> Setup {
 
 // A destination of your own.
 fn to(place: Place) -> Setup {
-  only(Target(to: Own(place), time: shape.ISO))
+  only(Target(Own(place)))
 }
 
 // "100 MB" in bytes; none when it isn't a size.
