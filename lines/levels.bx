@@ -1,5 +1,5 @@
 /*
-  levels.bx: how serious a line is, and which lines are wanted:
+  lines/levels.bx: how serious a line is, and which lines are wanted:
   "info,db=debug,http=off" read into a Filter.
 */
 

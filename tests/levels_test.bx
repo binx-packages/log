@@ -3,7 +3,7 @@
   "info,db=debug" wants.
 */
 
-import levels
+import lines.levels
 
 fn test_levels_by_name() {
   assert_eq(levels.number("info") ?? 0, levels.INFO)

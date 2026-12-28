@@ -1,5 +1,5 @@
 /*
-  files.bx: lines at the end of a file; a new file each day or when it's full;
+  writing/files.bx: lines at the end of a file; a new file each day or when it's full;
   and what happens to the old ones: packed, and removed when there are too many.
 
   The file stays open, and each group of lines is handed to the system at once:
@@ -10,12 +10,12 @@
 
 import fs
 import gzip
-import levels
+import lines.levels
 import log.{Files}
 import process
-import shape
+import lines.shape
 import time
-import writer
+import writing.writer
 
 // Where a destination is with its files.
 type State {
@@ -184,7 +184,7 @@ private fn added(now: fs.File?, look: Bool, path: String, text: String, sync: Bo
 
 /*
   A process that crashes closes the files it was the last to use, and a line that
-  went straight (writer.bx) makes its process the last one. Writing nothing finds
+  went straight (writing/writer.bx) makes its process the last one. Writing nothing finds
   out, and makes this process the last one.
 */
 private fn is_closed(f: fs.File) -> Bool {

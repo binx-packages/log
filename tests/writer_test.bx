@@ -9,7 +9,7 @@ import io
 import log
 import process
 import time
-import writer
+import writing.writer
 
 fn all_of(got: Channel[String]) -> List[String] {
   var out: List[String] = []

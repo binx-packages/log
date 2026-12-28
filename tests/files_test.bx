@@ -3,7 +3,7 @@
   the old ones. The time of a line is given, so a year passes in a test.
 */
 
-import files
+import writing.files
 import fs
 import log
 import process

@@ -12,18 +12,18 @@
     }
 
   In this file: writing a line, what every line carries, setting it up, and
-  reading lines in a test. The rest is in levels.bx (which lines are wanted),
-  shape.bx (what they look like), files.bx (new files, old files) and writer.bx
+  reading lines in a test. The rest is in lines/levels.bx (which lines are wanted),
+  lines/shape.bx (what they look like), writing/files.bx (new files, old files) and writing/writer.bx
   (the process that writes them).
 */
 
-import levels
+import lines.levels
 import math
 import os
 import process
-import shape
+import lines.shape
 import time
-import writer
+import writing.writer
 
 // ================================================================ writing a line
 

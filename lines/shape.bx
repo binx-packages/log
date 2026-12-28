@@ -1,5 +1,5 @@
 /*
-  shape.bx: what a line looks like: for people, as JSON or as logfmt; the time,
+  lines/shape.bx: what a line looks like: for people, as JSON or as logfmt; the time,
   the colors, and what must not be shown (secrets, codes that move the cursor).
 
   The values of a line travel as the inside of a JSON object, in one text, each
@@ -8,7 +8,7 @@
 */
 
 import json
-import levels
+import lines.levels
 import log.{Entry, Field, Form, Target}
 import time
 

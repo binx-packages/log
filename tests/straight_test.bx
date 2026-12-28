@@ -1,6 +1,6 @@
 /*
   straight_test.bx: lines that a process writes by itself, without the writer
-  (the straight lane, writer.bx). They must be the lines the writer would have
+  (the straight lane, writing/writer.bx). They must be the lines the writer would have
   written, and none may be lost when something goes wrong on the way.
 */
 
@@ -8,7 +8,7 @@ import fs
 import log
 import process
 import time
-import writer
+import writing.writer
 
 fn path() -> String! {
   "{fs.temp_dir()}/app.log"

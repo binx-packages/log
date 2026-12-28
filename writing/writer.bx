@@ -1,5 +1,5 @@
 /*
-  writer.bx: the process that writes, how the others reach it, and the straight
+  writing/writer.bx: the process that writes, how the others reach it, and the straight
   lane, by which a process writes a usual line itself when nobody else writes.
 
   Each process keeps a short text, its ticket: which levels are wanted, whether
@@ -23,14 +23,14 @@
 */
 
 import env
-import files
+import writing.files
 import fs
 import io
-import levels
+import lines.levels
 import log
 import math
 import process
-import shape
+import lines.shape
 import time
 
 // The names of what processes hold (process.put).

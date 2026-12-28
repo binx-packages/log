@@ -1,5 +1,5 @@
 {
   "name": "program",
-  "dependencies": {"log": "../.."},
+  "dependencies": {"log": "../../.."},
   "permissions": {"log": ["environment", "files"]}
 }
