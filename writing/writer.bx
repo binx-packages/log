@@ -1230,8 +1230,8 @@ private fn open(target: log.Target, filter: levels.Filter, zone: time.Zone?) -> 
   file, unless asked with "always".
 */
 fn wants_color(t: log.Target) -> Bool {
-  if t.color != "auto" {
-    return t.color == "always"
+  if t.color != log.Auto {
+    return t.color == log.Always
   }
   let on_terminal = match t.to {
     Screen -> io.errors_are_terminal()

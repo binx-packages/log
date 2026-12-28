@@ -493,11 +493,27 @@ enum Form {
   Yours(make: fn(Entry) -> String)
 }
 
+// When lines have colors.
+enum Colors {
+  // On a terminal, unless NO_COLOR or FORCE_COLOR say otherwise.
+  Auto = "auto"
+  Always = "always"
+  Never = "never"
+}
+
+// How often a new file starts.
+enum NewFile {
+  OnlyBySize = "never"
+  EachHour = "hour"
+  EachDay = "day"
+  EachWeek = "week"
+  EachMonth = "month"
+}
+
 // The files of one destination.
 type Files {
   path: String = ""
-  // "", "hour", "day", "week" or "month": how often a new one starts.
-  every: String = ""
+  every: NewFile = OnlyBySize
   most_bytes: Int = 0
   // What's kept: so many files, so many days, so many bytes. 0: all.
   keep: Int = 0
@@ -517,7 +533,7 @@ type Target {
   form: Form = People
   // none: what goes with the form.
   time: String? = none
-  color: String = "auto"
+  color: Colors = Auto
   palette: Map[String, String] = {}
   names: Map[String, String] = {}
   level_names: Map[String, String] = {}
@@ -710,7 +726,7 @@ type Setup {
   }
 
   // Colors: "auto" (on a terminal), "always" or "never".
-  fn color(self, when: String) -> Setup {
+  fn color(self, when: Colors) -> Setup {
     self.each(
       fn(t: Target) -> Target {
         var n = t
@@ -796,7 +812,7 @@ type Setup {
     self.new_file("month", keep)
   }
 
-  private fn new_file(self, every: String, keep: Int) -> Setup {
+  private fn new_file(self, every: NewFile, keep: Int) -> Setup {
     self.each_file(
       fn(f: Files) -> Files {
         var n = f

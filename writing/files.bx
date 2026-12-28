@@ -108,7 +108,7 @@ type State {
   private var fn turn(self, ns: Int) {
     self.let_go()
     let every = self.files.every
-    if every == "" {
+    if every == log.OnlyBySize {
       self.path = self.files.path
       self.until = 9_223_372_036_854_775_807
     } else {
@@ -268,28 +268,28 @@ fn named(path: String, stamp: String) -> String {
   "{path.slice(0, at)}-{stamp}{path.slice(at, path.len())}"
 }
 
-private fn stamp_layout(every: String) -> String {
+private fn stamp_layout(every: log.NewFile) -> String {
   match every {
-    "hour" -> "YYYY-MM-DD[T]HH"
-    "month" -> "YYYY-MM"
+    EachHour -> "YYYY-MM-DD[T]HH"
+    EachMonth -> "YYYY-MM"
     _ -> "YYYY-MM-DD"
   }
 }
 
-private fn start_of(every: String, t: time.Time) -> time.Time {
+private fn start_of(every: log.NewFile, t: time.Time) -> time.Time {
   match every {
-    "hour" -> t.start_of_hour()
-    "week" -> t.start_of_week()
-    "month" -> t.start_of_month()
+    EachHour -> t.start_of_hour()
+    EachWeek -> t.start_of_week()
+    EachMonth -> t.start_of_month()
     _ -> t.start_of_day()
   }
 }
 
-private fn end_of(every: String, from: time.Time) -> time.Time {
+private fn end_of(every: log.NewFile, from: time.Time) -> time.Time {
   match every {
-    "hour" -> from.add_hours(1)
-    "week" -> from.add_days(7).start_of_day()
-    "month" -> from.add_months(1).start_of_day()
+    EachHour -> from.add_hours(1)
+    EachWeek -> from.add_days(7).start_of_day()
+    EachMonth -> from.add_months(1).start_of_day()
     _ -> from.add_days(1).start_of_day()
   }
 }

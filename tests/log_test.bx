@@ -403,7 +403,7 @@ fn test_settings_go_to_the_left() {
   assert_eq(s.targets[0].wanted, "warn")
   assert_eq(s.targets[1].wanted, "debug")
   assert_eq(s.targets[1].files, log.Files(path: "a.log", every: "day", keep: 14))
-  assert_eq(s.targets[0].color + s.targets[1].color, "nevernever")
+  assert_eq([s.targets[0].color, s.targets[1].color], ["never", "never"])
 }
 
 fn test_a_level_from_the_environment() -> ! {

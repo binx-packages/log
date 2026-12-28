@@ -284,7 +284,7 @@ fn main() {
 | `.level_names({...})` | Other names for the levels |
 | `.time(layout)` | `"HH:mm:ss"` or [any layout of `time.format`](https://github.com/binx-lang/compiler/blob/main/docs/stdlib.md), `"iso"`, `"unix"`, `"unix_ms"`, `"unix_ns"`, or `""` for no time |
 | `.zone(name)` | Whose time: `"America/Montreal"`, `"Local"`. UTC when you don't say |
-| `.color(when)` | `"auto"`, `"always"` or `"never"` |
+| `.color(when)` | `"auto"`, `"always"` or `"never"`. Your editor lists them, and any other word doesn't compile |
 | `.colors({...})` | Other colors, for a level's name, `time`, `part` or `name`: `{"info": "34"}`. They are the codes of a terminal |
 
 - Colors only show on a terminal. `NO_COLOR` and `TERM=dumb` take them off, `FORCE_COLOR` puts them on.
