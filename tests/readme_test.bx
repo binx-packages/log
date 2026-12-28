@@ -39,10 +39,23 @@ fn without_time(line: String) -> String {
   line
 }
 
+// How long something took is another one at each run too: `ms=0`, `ms=4`.
+fn without_length(line: String) -> String {
+  let at = line.find(" ms=") ?? line.len()
+  if at == line.len() {
+    return line
+  }
+  var end = at + 4
+  while end < line.len() and line.byte(end) >= 48 and line.byte(end) < 58 {
+    end += 1
+  }
+  line.slice(0, at) + " ms=<n>" + line.slice(end, line.len())
+}
+
 fn lines_of(text: String) -> List[String] {
   var out: List[String] = []
   for line in text.trim().split("\n") {
-    out.push(without_time(line))
+    out.push(without_length(without_time(line)))
   }
   out
 }
