@@ -17,10 +17,10 @@ type Line {
   failure: String = ""
 }
 
-// Builds testdata/program, and gives the path of what can be run.
+// Builds tests/data/program, and gives the path of what can be run.
 fn built() -> String! {
   let program = "{fs.temp_dir()}/program"
-  command.new("binx").args(["build", "main.bx", "-o", program]).dir("testdata/program").run()?.check()
+  command.new("binx").args(["build", "main.bx", "-o", program]).dir("tests/data/program").run()?.check()
   program
 }
 

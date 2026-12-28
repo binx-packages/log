@@ -2,7 +2,7 @@
 # Runs the package's tests with coverage: ./test.sh [binx test arguments]
 #
 # Every line must run (100%). Some tests build and run small programs from
-# testdata/, to see what's left in a file when a program ends in every way.
+# tests/data/, to see what's left in a file when a program ends in every way.
 set -eu
 cd "$(dirname "$0")"
 

@@ -20,10 +20,10 @@ Where things are:
 
 Two rules hold for every change:
 
-- Without a queue, a line is written before the program goes on. `programs_test.bx` ends programs in every way to check it.
+- Without a queue, a line is written before the program goes on. `tests/programs_test.bx` ends programs in every way to check it.
 - A line that isn't wanted costs next to nothing. Look at `binx bench` before and after, and at `python3 bench/run.py` (it needs Go and Rust).
 
-After a change in `writer.bx`, run `binx test --seeds 200 writer_test.bx` and `binx test --seeds 200 straight_test.bx` too: each tries 200 orders of the processes.
+After a change in `writer.bx`, run `binx test --seeds 200 tests/writer_test.bx` and `binx test --seeds 200 tests/straight_test.bx` too: each tries 200 orders of the processes.
 
 For anything bigger than a fix, open an issue first. One pull request per change.
 
