@@ -1,6 +1,6 @@
 # log
 
-The everyday log of a [BinX](https://github.com/binx-lang/compiler) program: lines with a level and values, on the screen and in files, for people or as JSON. It does what Laravel's `Log` and Monolog do, and Go's zap and Rust's tracing.
+The everyday log of a [BinX](https://github.com/binx-lang/compiler) program: lines with a level and values, on the screen and in files, for people or as JSON. Passwords and keys are hidden by themselves.
 
 ```sh
 binx add github.com/binx-packages/log
