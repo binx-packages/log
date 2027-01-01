@@ -30,6 +30,8 @@ type State {
   size: Int = 0
   // There are old files to look at, and the process that does.
   untidy: Bool = false
+  // Lines were lost since the file turned, and the old files were looked at for that.
+  hurried: Bool = false
   tidying: Process? = none
   // Lines that couldn't be written by the last `write`, and why.
   lost: Int = 0
@@ -67,6 +69,12 @@ type State {
     // After the lines: before the first one, there may be no folder yet.
     if self.untidy and self.lost == 0 {
       self.untidy = false
+      self.tidy()
+    }
+
+    // The disk may be full, and the old files that may go are what fills it.
+    if self.lost > 0 and self.untidy and not self.hurried and fs.is_dir(folder_of(self.path)) {
+      self.hurried = true
       self.tidy()
     }
   }
@@ -117,6 +125,7 @@ type State {
       self.until = end_of(every, from).ns
     }
     self.size = fs.size(self.path) ?? 0
+    self.hurried = false
     self.untidy = true
   }
 
@@ -322,13 +331,30 @@ private fn tidy_after(before: Process?, f: Files, current: String) {
 // Packs the old files and removes the ones that are too many, too old or too
 // much. `current` is never touched.
 fn tidy_up(f: Files, current: String, now: time.Time) -> ! {
+  // First those that go whatever their size: packing needs room, and on a full disk this
+  // is what makes it.
+  remove_old(f, current, now, false)
+
+  // One that can't be packed stays as it is, and doesn't keep the others from it.
+  var problem: Error? = none
   if f.compress {
     for old in old_files(f, current) {
       if not old.path.ends_with(".gz") {
-        pack(old.path)
+        pack(old.path) catch e {
+          problem = e
+        }
       }
     }
   }
+  remove_old(f, current, now, true)
+  match problem {
+    some(e) -> return e
+    none -> {}
+  }
+}
+
+// Removes the old files that are too many or too old and, with `by_size`, too much.
+private fn remove_old(f: Files, current: String, now: time.Time, by_size: Bool) -> ! {
   let olds = old_files(f, current)
   let oldest_day = now.add_days(-f.keep_days).format("YYYY-MM-DD")
   var files = 1
@@ -342,7 +368,7 @@ fn tidy_up(f: Files, current: String, now: time.Time) -> ! {
     bytes += old.size
     let too_many = f.keep > 0 and files > f.keep
     let too_old = f.keep_days > 0 and day < oldest_day.slice(0, day.len())
-    let too_much = f.keep_bytes > 0 and bytes > f.keep_bytes
+    let too_much = by_size and f.keep_bytes > 0 and bytes > f.keep_bytes
     if too_many or too_old or too_much {
       fs.remove(old.path)
     }
@@ -400,6 +426,15 @@ private fn is_stamp(text: String) -> Bool {
 */
 fn pack(path: String) -> ! {
   let part = path + ".gz.part"
+  pack_into(path, part) catch e {
+    fs.remove(part) catch _ {}
+    return e
+  }
+  fs.rename(part, path + ".gz")
+  fs.remove(path)
+}
+
+private fn pack_into(path: String, part: String) -> ! {
   let from = fs.open_raw(path)
   let to = fs.create(part)
   while true {
@@ -410,6 +445,4 @@ fn pack(path: String) -> ! {
   }
   from.close()
   to.close()
-  fs.rename(part, path + ".gz")
-  fs.remove(path)
 }

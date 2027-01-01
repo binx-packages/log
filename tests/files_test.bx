@@ -299,3 +299,38 @@ fn test_a_file_without_a_folder() -> ! {
   assert_eq(files.old_files(f, "README.md").len(), 0)
   assert_eq(files.old_files(log.to_file("/log-of-nobody.log").targets[0].files, "").len(), 0)
 }
+
+// ================================================================ a full disk
+
+// The old files that are too many go before anything is packed: packing needs room, and
+// with none of it nothing was ever removed. (A folder with the name of the packed file
+// stands for the disk that has no room.)
+fn test_old_files_go_also_when_they_cannot_be_packed() -> ! {
+  let dir = folder_with(["app-2026-12-21.log", "app-2026-12-22.log", "app-2026-12-23.log", "app-2026-12-24.log"])
+  for day in 21..25 {
+    if day != 24 {
+      fs.make_dir("{dir}/app-2026-12-{day}.log.gz.part/x")
+    }
+  }
+  let f = log.to_file("{dir}/app.log").daily(3).compress().targets[0].files
+  match files.tidy_up(f, "{dir}/app-2026-12-25.log", time.Time(NS, 0, none)) {
+    ok -> panic("packed")
+    err(e) -> assert(e.message.contains("app-2026-12-23.log.gz.part"), e.message)
+  }
+  let names = fs.list(dir).filter(fn(name) => not name.ends_with(".part"))
+  assert_eq(names, ["app-2026-12-23.log", "app-2026-12-24.log.gz"])
+}
+
+// Today's file can't be made (here a folder has its name; on a full disk there's no room):
+// the old ones go all the same, once, and the next lines find room.
+fn test_old_files_go_when_lines_are_lost() -> ! {
+  let dir = folder_with(["app-2026-12-21.log", "app-2026-12-22.log", "app-2026-12-26.log"])
+  fs.make_dir("{dir}/app-2026-12-27.log")
+  var s = after(state(log.to_file("{dir}/app.log").daily(2), none), "a", NS)
+  assert_eq(s.lost, 1)
+  assert_eq(fs.list(dir), ["app-2026-12-26.log", "app-2026-12-27.log"])
+  fs.remove("{dir}/app-2026-12-27.log")
+  s = after(s, "b", NS + 1)
+  assert_eq(s.lost, 0)
+  assert_eq(fs.read("{dir}/app-2026-12-27.log"), "b\n")
+}

@@ -235,7 +235,7 @@ fn main() {
 - Sizes are in `B`, `KB`, `MB` or `GB`, and a KB is 1,024 bytes. Dates are those of `.zone(...)`, or else UTC.
 - Only files with a name this package gives are ever packed or removed. `app-backup.log` stays.
 - **logrotate** works without a signal: every 100 ms the package looks whether the file still has its name, so when it's moved away, a new one starts. Lines of those 100 ms go to the end of the old one, where nothing is lost.
-- **A full disk, or a folder you can't write in, never stops the program.** The log says so once on the error output and counts the lines that are lost (`log.stats().lost`). When the file works again, it has a line that says how many.
+- **A full disk, or a folder you can't write in, never stops the program.** The log says so once on the error output and counts the lines that are lost (`log.stats().lost`). When the file works again, it has a line that says how many. The old files that are too many or too old go first, before anything is packed: that is often what makes the room.
 
 ## Forms: people, JSON, logfmt, yours
 
